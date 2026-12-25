@@ -982,15 +982,19 @@ def forward_backward_pipelining_with_interleaving(
     # virtual_microbatch_id in [0, total_num_microbatches)
 
     config = get_model_config(model[0])
+    use_symmetric_p2p = getattr(config, 'use_symmetric_memory_p2p', False) and not forward_only
     if p2p_communicator is None and pg_collection is None:
-        p2p_communicator = P2PCommunicator(
-            pp_group=parallel_state.get_pipeline_model_parallel_group(), config=config
-        )
+        pp_group = parallel_state.get_pipeline_model_parallel_group()
+        if use_symmetric_p2p:
+            p2p_communicator = getattr(model[0], '_symmetric_p2p_communicator', None)
+        if p2p_communicator is None or p2p_communicator.pp_group is not pp_group:
+            p2p_communicator = P2PCommunicator(pp_group=pp_group, config=config)
+            if use_symmetric_p2p:
+                model[0]._symmetric_p2p_communicator = p2p_communicator
         tp_group = parallel_state.get_tensor_model_parallel_group()
         cp_group = parallel_state.get_context_parallel_group()
         cp_size = cp_group.size()
         embd_group = parallel_state.get_embedding_group(check_initialized=False)
-        pp_group = parallel_state.get_pipeline_model_parallel_group()
         pos_emb_group = parallel_state.get_position_embedding_group(check_initialized=False)
 
         pg_collection = ProcessGroupCollection()
@@ -1031,6 +1035,16 @@ def forward_backward_pipelining_with_interleaving(
 
     if getattr(config, "moe_paged_stash", False):
         paged_stash_reset(enabled=not forward_only, config=config)
+
+    if use_symmetric_p2p:
+        if type(p2p_communicator) is not P2PCommunicator or isinstance(
+            p2p_communicator.pp_group, list
+        ):
+            raise ValueError("Symmetric P2P requires the standard interleaved PP communicator")
+        if getattr(config, 'cuda_graph_impl', 'none') != 'none' or getattr(
+            config, 'enable_cuda_graph', False
+        ):
+            raise ValueError("Symmetric P2P requires eager training")
 
     if config.overlap_p2p_comm and config.batch_p2p_comm:
         raise ValueError("Can not use both overlap_p2p_comm and batch_p2p_comm")
@@ -1499,6 +1513,8 @@ def forward_backward_pipelining_with_interleaving(
     pp_group = p2p_communicator.pp_group
 
     # Run warmup forward passes.
+    if use_symmetric_p2p:
+        p2p_communicator.begin_symmetric_p2p_step(tensor_shape, num_microbatches, num_model_chunks)
     nvtx_range_push(suffix="warmup")
     input_tensors[0].append(
         p2p_communicator.recv_forward(
@@ -2035,6 +2051,9 @@ def forward_backward_pipelining_with_interleaving(
     assert (
         not recv_next_wait_handles
     ), 'recv_next_wait_handles should be cleared at the end of a step'
+
+    if use_symmetric_p2p:
+        p2p_communicator.finish_symmetric_p2p_step()
 
     if config.finalize_model_grads_func is not None and not forward_only:
 

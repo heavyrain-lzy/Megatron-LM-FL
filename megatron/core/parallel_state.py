@@ -36,6 +36,9 @@ except ImportError:
 _TENSOR_MODEL_PARALLEL_GROUP = None
 # Inter-layer model parallel group that the current rank belongs to.
 _PIPELINE_MODEL_PARALLEL_GROUP = None
+# Independent signal channel for the backward direction when both PP neighbors are the same.
+_SYMMETRIC_P2P_BACKWARD_GROUP = None
+_SYMMETRIC_P2P_REUSE_GROUP = None
 # Model parallel group (both intra- and pipeline) that the current rank belongs to.
 _MODEL_PARALLEL_GROUP = None
 # Model parallel group (both intra-, pipeline, and expert) that the current rank belongs to.
@@ -596,6 +599,8 @@ def initialize_model_parallel(
     rank_offset: int = 0,
     local_world_size: Optional[int] = None,
     create_dualpipev_parallel_size: bool = False,  # FlagScale Modify
+    use_symmetric_memory_p2p: bool = False,
+    symmetric_p2p_backward_slots: int = 0,
 ) -> None:
     """Initialize model data parallel groups.
 
@@ -628,6 +633,9 @@ def initialize_model_parallel(
         pipeline_model_parallel_comm_backend (str, optional):
             The backend to use for pipeline parallel communication.
             If None, the default backend will be used.
+
+        use_symmetric_memory_p2p (bool, default = False):
+            Create an independent NCCL backward signal group for two-rank pipelines.
 
         use_sharp (bool, default = False):
             Set the use of SHARP for the collective communications of
@@ -1139,6 +1147,7 @@ def initialize_model_parallel(
         os.environ["UCX_NET_DEVICES"] = "all"
         os.environ["UCC_CL_BASIC_TLS"] = "^sharp,nccl"
 
+    global _SYMMETRIC_P2P_BACKWARD_GROUP, _SYMMETRIC_P2P_REUSE_GROUP
     for ranks in decoder_rank_generator.get_ranks('pp'):
         group = create_group(
             ranks,
@@ -1167,6 +1176,29 @@ def initialize_model_parallel(
             else:
                 _PIPELINE_MODEL_PARALLEL_GROUP = [_PIPELINE_MODEL_PARALLEL_GROUP, group]
                 _PIPELINE_GLOBAL_RANKS = [_PIPELINE_GLOBAL_RANKS, ranks]
+
+        if use_symmetric_memory_p2p and len(ranks) == 2:
+            backward_group = create_group(
+                ranks,
+                timeout=timeout,
+                backend="nccl",
+                pg_options=get_nccl_options("pp", nccl_comm_cfgs),
+                group_desc="SYMMETRIC_P2P_BACKWARD_GROUP",
+            )
+            if rank in ranks:
+                _SYMMETRIC_P2P_BACKWARD_GROUP = backward_group
+
+        if use_symmetric_memory_p2p and symmetric_p2p_backward_slots > 0 and len(ranks) > 1:
+            # In PP>2 a backward credit travels in the same direction as forward data.
+            reuse_group = create_group(
+                ranks,
+                timeout=timeout,
+                backend="nccl",
+                pg_options=get_nccl_options("pp", nccl_comm_cfgs),
+                group_desc="SYMMETRIC_P2P_REUSE_GROUP",
+            )
+            if rank in ranks:
+                _SYMMETRIC_P2P_REUSE_GROUP = reuse_group
 
         embedding_ranks = get_embedding_ranks(ranks)
         group = create_group(
@@ -1628,6 +1660,16 @@ def get_pipeline_model_parallel_group(check_initialized=True):
             _PIPELINE_MODEL_PARALLEL_GROUP is not None
         ), "pipeline_model parallel group is not initialized"
     return _PIPELINE_MODEL_PARALLEL_GROUP
+
+
+def get_symmetric_p2p_backward_group() -> torch.distributed.ProcessGroup | None:
+    """Return the independent backward signal group for two-rank symmetric P2P."""
+    return _SYMMETRIC_P2P_BACKWARD_GROUP
+
+
+def get_symmetric_p2p_reuse_group() -> torch.distributed.ProcessGroup | None:
+    """Return the isolated signal group for reusable backward slots."""
+    return _SYMMETRIC_P2P_REUSE_GROUP
 
 
 def get_data_parallel_group(with_context_parallel=False, partial_data_parallel=False):
@@ -2759,6 +2801,10 @@ def destroy_model_parallel():
 
     global _PIPELINE_MODEL_PARALLEL_GROUP
     _PIPELINE_MODEL_PARALLEL_GROUP = None
+
+    global _SYMMETRIC_P2P_BACKWARD_GROUP, _SYMMETRIC_P2P_REUSE_GROUP
+    _SYMMETRIC_P2P_BACKWARD_GROUP = None
+    _SYMMETRIC_P2P_REUSE_GROUP = None
 
     global _DATA_PARALLEL_GROUP
     _DATA_PARALLEL_GROUP = None

@@ -314,6 +314,17 @@ class ModelParallelConfig:
        computation. Must be False if batch_p2p_comm is true.
     """
 
+    use_symmetric_memory_p2p: bool = False
+    """Experimental NCCL one-sided P2P for fixed-shape interleaved 1F1B training.
+
+    Supports eager dense and combined MoE schedules. Reserves one receive slot per
+    direction per virtual microbatch and fences reuse between steps. Forward-only
+    evaluation uses regular P2P.
+    """
+
+    symmetric_p2p_backward_slots: int = 0
+    """Bound registered backward receive slots using copy-out and reuse signals; 0 disables."""
+
     batch_p2p_comm: bool = True
     """Use batch_isend_irecv instead of individual isend/irecv calls. Must be False if
        overlap_p2p_comm is True.
@@ -479,6 +490,21 @@ class ModelParallelConfig:
 
         if self.microbatch_group_size_per_vp_stage is None:
             self.microbatch_group_size_per_vp_stage = self.pipeline_model_parallel_size
+
+        if self.symmetric_p2p_backward_slots < 0:
+            raise ValueError("Symmetric P2P backward slot limit must be nonnegative")
+        if self.symmetric_p2p_backward_slots and not self.use_symmetric_memory_p2p:
+            raise ValueError("A backward slot limit requires symmetric-memory P2P")
+        if self.use_symmetric_memory_p2p:
+            if (
+                self.pipeline_model_parallel_size < 2
+                or (self.virtual_pipeline_model_parallel_size or 0) < 2
+            ):
+                raise ValueError("Symmetric-memory P2P requires interleaved pipeline parallelism")
+            if not self.overlap_p2p_comm or self.batch_p2p_comm or self.use_ring_exchange_p2p:
+                raise ValueError("Symmetric-memory P2P requires unbatched P2P overlap")
+            if self.variable_seq_lengths or self.mtp_standalone or self.enable_hetero:
+                raise ValueError("Symmetric-memory P2P requires a homogeneous, fixed-shape pipeline")
 
         if self.overlap_p2p_comm_warmup_flush:
             if not self.overlap_p2p_comm or self.batch_p2p_comm:

@@ -364,6 +364,8 @@ def _initialize_distributed(get_embedding_ranks, get_position_embedding_ranks, s
                 create_gloo_process_groups=args.use_gloo_process_groups,
                 high_priority_stream_groups=args.high_priority_stream_groups,
                 sharp_enabled_group=args.sharp_enabled_group,
+                use_symmetric_memory_p2p=getattr(args, 'use_symmetric_memory_p2p', False),
+                symmetric_p2p_backward_slots=getattr(args, 'symmetric_p2p_backward_slots', 0),
             )
             print_rank_0(
                 f"> initialized tensor model parallel with size "

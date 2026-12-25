@@ -71,6 +71,7 @@ def _batched_p2p_ops(
     return reqs
 
 
+@nvtx_decorator("pp.two_sided.submit")
 def _p2p_ops(
     *,
     tensor_send_prev: Optional[torch.Tensor],
@@ -167,6 +168,8 @@ class P2PCommunicator:
         # Basic attrs
         self.pp_group = pp_group
         self.config = config
+        self._symmetric_p2p = None
+        self._symmetric_p2p_active = False
         ######## FlagScale Begin ########
         if not isinstance(self.pp_group, list):
             world_size = self.pp_group.size()
@@ -203,6 +206,46 @@ class P2PCommunicator:
     def current_stage(self) -> int:
         """Return current pipeline stage index (0-indexed)."""
         return get_pg_rank(self.pp_group)  # FlagScale Modify
+
+    def begin_symmetric_p2p_step(
+        self, tensor_shape: Shape, num_microbatches: int, num_model_chunks: int
+    ) -> None:
+        """Initialize or reuse the registered slots for one interleaved training step."""
+        from megatron.core import parallel_state
+        from megatron.core.pipeline_parallel.symmetric_p2p import SymmetricP2PTransport
+
+        pp_group = self.pp_group
+        if isinstance(pp_group, list) or dist.get_backend(pp_group) != "nccl":
+            raise ValueError("Symmetric P2P requires one NCCL PP group per rank")
+        backward_group = pp_group
+        if pp_group.size() == 2:
+            if pp_group is not parallel_state.get_pipeline_model_parallel_group(
+                check_initialized=False
+            ):
+                raise ValueError("Symmetric P2P with PP=2 requires Megatron-managed process groups")
+            backward_group = parallel_state.get_symmetric_p2p_backward_group()
+            if backward_group is None:
+                raise ValueError("Initialize model parallel with use_symmetric_memory_p2p=True")
+
+        backward_slots = self.config.symmetric_p2p_backward_slots
+        reuse_group = parallel_state.get_symmetric_p2p_reuse_group() if backward_slots else None
+        if backward_slots and reuse_group is None:
+            raise ValueError("Bounded symmetric P2P requires an independent reuse signal group")
+        shape, dtype = tuple(tensor_shape), self.config.pipeline_dtype
+        transport = self._symmetric_p2p
+        if transport is None:
+            transport = self._symmetric_p2p = SymmetricP2PTransport(
+                pp_group, backward_group, shape, dtype, backward_slots, reuse_group
+            )
+        elif transport.shape != shape or transport.dtype != dtype:
+            raise ValueError("Symmetric P2P requires the same payload shape/dtype across steps")
+        transport.begin_step(num_microbatches * num_model_chunks)
+        self._symmetric_p2p_active = True
+
+    def finish_symmetric_p2p_step(self) -> None:
+        """Drain the symmetric communication streams and fence slot reuse."""
+        self._symmetric_p2p.finish_step()
+        self._symmetric_p2p_active = False
 
     def _communicate_shapes(self, tensor_send_next, tensor_send_prev, recv_prev, recv_next):
         """Communicate tensor shapes between stages. Used to communicate
@@ -342,6 +385,19 @@ class P2PCommunicator:
         """
 
         config = self.config
+        if self._symmetric_p2p_active:
+            if group is not None and group is not self.pp_group:
+                raise ValueError("Symmetric P2P does not support PP group overrides")
+            if tensor_shape is not None and tuple(tensor_shape) != self._symmetric_p2p.shape:
+                raise ValueError("Symmetric P2P requires a fixed payload shape")
+            return self._symmetric_p2p.communicate(
+                send_next=tensor_send_next,
+                send_prev=tensor_send_prev,
+                recv_prev=recv_prev,
+                recv_next=recv_next,
+                wait_on_reqs=wait_on_reqs,
+            )
+
         tensor_recv_prev_func = None
         tensor_recv_next_func = None
 
