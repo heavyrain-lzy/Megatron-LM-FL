@@ -85,7 +85,8 @@ try:
     from flash_attn.cute import flash_attn_varlen_func as flash_attn4_varlen_func
 
     HAVE_FA4 = True
-except ImportError:
+except (ImportError, AttributeError):
+    # An incompatible optional CuTe DSL must not prevent FA2/TE training.
     HAVE_FA4 = False
 
 try:
