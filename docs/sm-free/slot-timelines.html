@@ -1,0 +1,48 @@
+<title>Zero‑SM 槽时序</title>
+<meta name="claude:search" content="Megatron Zero-SM 流水线并行面试讲解图。画出整步独占接收槽、步末 ACK 和反向两槽环形复用的时序，并解释显存取舍。">
+<meta name="claude:viewport-fit-sides" content="cover">
+<style>
+/* A technical note: two timelines in reading order, followed by their memory budget. */
+:root{--bg:#edf2f6;--paper:#fff;--ink:#112b3b;--muted:#455d69;--line:#c3d3dd;--accent:#155d87;--display:"Noto Sans SC",system-ui,sans-serif;--body:system-ui,"PingFang SC","Microsoft YaHei",sans-serif;--mono:ui-monospace,SFMono-Regular,Consolas,monospace}
+@media(prefers-color-scheme:dark){:root:not([data-theme="light"]){color-scheme:dark;--bg:#101c26;--paper:#172733;--ink:#e1edf5;--muted:#aec4d2;--line:#36505f;--accent:#8bcbf3}}
+:root[data-theme="dark"]{color-scheme:dark;--bg:#101c26;--paper:#172733;--ink:#e1edf5;--muted:#aec4d2;--line:#36505f;--accent:#8bcbf3}
+body{background:var(--bg);color:var(--ink);font:1rem/1.75 var(--body)}main{max-width:70rem;margin-inline:auto;padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px));padding-block:clamp(2rem,5vw,4rem);display:grid;gap:2.25rem}header,section{display:grid;gap:.65rem}h1,h2,p,figure,blockquote{margin:0}h1,h2{font-family:var(--display);text-wrap:balance;line-height:1.3}h1{font-size:clamp(2rem,5vw,3.45rem)}h2{font-size:clamp(1.3rem,3vw,1.85rem)}p,blockquote,figcaption{max-width:68ch}.label{font:.76rem/1.4 var(--mono);letter-spacing:.13em;color:var(--accent)}.muted,figcaption{color:var(--muted)}figure{background:var(--paper);border:1px solid var(--line);padding:clamp(.6rem,2vw,1.2rem);display:grid;gap:.65rem;min-width:0} .scroll{overflow-x:auto;min-width:0}pre.mermaid{min-width:700px;margin:0}figcaption{font-size:.9rem}code{font-family:var(--mono);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}blockquote{border-inline-start:3px solid var(--accent);padding-inline-start:1rem}strong{color:var(--ink)}
+</style>
+<main lang="zh-CN">
+<header><div class="label">MEGATRON / PIPELINE PARALLELISM</div><h1>Zero‑SM 槽时序</h1><p>同一个问题，两种答案：<strong>什么时候能安全覆盖远端接收槽？</strong> 时间从上到下。发送端和接收端按当前消息方向命名，画的是 CUDA 流上的执行依赖，不是 CPU 同步顺序。</p></header>
+<section><div class="label">已用于性能实验</div><h2>整步独占槽：最后一个读者结束后，才能跨步复用</h2>
+<figure><div class="scroll"><pre class="mermaid">sequenceDiagram
+    participant P as 发送端计算流
+    participant S as 发送端 send stream
+    participant R as 接收端 recv stream / 注册槽
+    participant C as 接收端计算流
+    P->>S: 生产激活完成；send stream 等生产事件
+    S->>S: detach + record_stream；复制进 staging
+    S->>R: put_signal：写远端 slot[i]，通知数据就绪
+    Note over P,S: 发送方后续计算不等接收匹配
+    R->>R: wait_signal 完成；记录这一条的 ready event
+    R-->>C: 到消费点，计算流只等这条 ready event
+    C->>C: 前向读取 slot[i]；反向或重算仍可能引用旧存储
+    C-->>R: 步末：最后的读取完成，且双向通信已 drain
+    R-->>S: 步末 ACK：本步槽可复用
+    S->>R: 下步：等 ACK 后才可覆盖旧槽
+</pre></div><figcaption>以一条前向消息为例。整步版的反向消息也独占槽。图中只画一个方向；实际步末两端互相确认。<code>detach()</code> 保住旧 storage 引用，不是数据快照；<code>record_stream()</code> 防止 allocator 在异步 staging copy 完成前回收它。</figcaption></figure></section>
+<section><div class="label">实验路径 · 尚未完成 160K 训练验证</div><h2>反向两槽环：先拷出梯度，再发复用确认</h2>
+<figure><div class="scroll"><pre class="mermaid">sequenceDiagram
+    participant S as 发送端 send stream
+    participant R as 接收端 recv stream / 注册槽
+    participant C as 接收端计算流
+    S->>R: 梯度 g0 → slot 0，数据 signal
+    R->>R: wait_signal；clone 到普通张量 local0
+    R-->>S: 复用 credit 0（独立 communicator）
+    R-->>C: 记录 ready event；消费时等它，读取 local0
+    S->>R: 梯度 g1 → slot 1，数据 signal
+    Note over S,R: g1 同样拷出并发送 credit 1；中间步骤省略
+    S->>S: g2 先拷进 staging；等待 credit 0
+    S->>R: 梯度 g2 → slot 0，覆盖旧注册槽
+    Note over R,C: local0 与 slot 0 已分离；覆盖不影响 local0
+    R-->>S: 步末：排清余下 credit，并完成整步 ACK
+</pre></div><figcaption>消息从 0 编号，槽号为 <code>i % 2</code>。每次 copy-out 完成就返还 credit；发送端从第 3 条消息起消费对应 credit。步末消耗余下 credit 并等待 ACK，再重置索引。前向槽不改，仍按整步管理。</figcaption></figure></section>
+<section><h2>显存账：少注册多少，和实际峰值是两回事</h2><p>例：160K / CP16，单条消息 <strong>320 MiB</strong>，GA8 × VPP2 = 16。整步版是 <code>(16 + 16 + 2) × 320 MiB = 10.625 GiB/卡</code>；仅反向改两槽后是 <code>(16 + 2 + 2) × 320 MiB = 6.250 GiB/卡</code>。最后的 <code>+2</code> 是两个方向的发送 staging。</p><p class="muted">理论少注册 <strong>4.375 GiB/卡</strong>，不包括 copy-out 张量或 NCCL 工作区。160K 小环仍在首步梯度收尾的 NCCL 分配处 OOM，不能报告整卡峰值降低或加速。</p></section>
+<section><h2>面试时怎么讲</h2><blockquote>先指数据 signal：它回答「能读了吗」。再指 credit：它回答「能覆盖了吗」。前向激活可能被反向重算引用，所以整步独占；反向把梯度拷到独立存储后，注册槽就不必等反向算完。单边的加速点是让发送方计算不再等接收匹配，不是让接收方跳过数据依赖。</blockquote></section>
+</main>
