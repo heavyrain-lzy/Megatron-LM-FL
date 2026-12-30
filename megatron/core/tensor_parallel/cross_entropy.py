@@ -240,22 +240,18 @@ class _VocabParallelCrossEntropyChunked(torch.autograd.Function):
     of fp32 logits exists in memory at a time instead of the full
     [seq_len, batch, vocab/TP] tensor.
 
-    Forward peak memory:
-        Original : bf16_input + fp32_logits = S*B*V*2 + S*B*V*4  (~10.5 GiB)
-        Chunked  : bf16_input + fp32_chunk  = S*B*V*2 + C*B*V*4  (~4.4 GiB, C=4096)
-
-    Backward uses recomputation (same pattern as activation recompute): the
-    fp32 softmax is NOT saved from forward; instead the forward pass is re-run
-    per chunk during backward to recover the softmax needed for gradient
-    computation.
-
-    The computation logic is 100% delegated to VocabParallelCrossEntropy static
-    methods — no numerical differences from the original implementation.
+    Forward saves the full input for backward. Backward recomputes one
+    FP32 softmax at a time but still allocates a full input gradient.
     """
 
     @staticmethod
     def _run_chunk_forward(
-        chunk_logits_bf16, chunk_target, vocab_start_index, vocab_end_index, label_smoothing
+        chunk_logits_bf16,
+        chunk_target,
+        vocab_start_index,
+        vocab_end_index,
+        label_smoothing,
+        tp_group,
     ):
         """Run one chunk through the full forward pass.
 
@@ -266,10 +262,11 @@ class _VocabParallelCrossEntropyChunked(torch.autograd.Function):
             masked_target_1d : [chunk_size * batch], int64
         """
         # Step 1 — convert to fp32 and find per-position max
+        # The eager helpers modify FP32 logits in-place. Preserve the saved input.
+        if chunk_logits_bf16.dtype == torch.float32:
+            chunk_logits_bf16 = chunk_logits_bf16.clone()
         chunk_logits, logits_max = VocabParallelCrossEntropy.calculate_logits_max(chunk_logits_bf16)
-        torch.distributed.all_reduce(
-            logits_max, op=torch.distributed.ReduceOp.MAX, group=get_tensor_model_parallel_group()
-        )
+        torch.distributed.all_reduce(logits_max, op=torch.distributed.ReduceOp.MAX, group=tp_group)
 
         # Step 2 — subtract max, extract ground-truth logit, compute exp
         (target_mask, masked_target_1d, predicted_logits, sum_exp_logits, exp_logits) = (
@@ -278,14 +275,10 @@ class _VocabParallelCrossEntropyChunked(torch.autograd.Function):
             )
         )
         torch.distributed.all_reduce(
-            predicted_logits,
-            op=torch.distributed.ReduceOp.SUM,
-            group=get_tensor_model_parallel_group(),
+            predicted_logits, op=torch.distributed.ReduceOp.SUM, group=tp_group
         )
         torch.distributed.all_reduce(
-            sum_exp_logits,
-            op=torch.distributed.ReduceOp.SUM,
-            group=get_tensor_model_parallel_group(),
+            sum_exp_logits, op=torch.distributed.ReduceOp.SUM, group=tp_group
         )
 
         # Step 3 — compute loss and normalise exp_logits into softmax (in-place)
@@ -305,7 +298,7 @@ class _VocabParallelCrossEntropyChunked(torch.autograd.Function):
         return softmax, chunk_loss, target_mask, masked_target_1d
 
     @staticmethod
-    def forward(ctx, vocab_parallel_logits, target, label_smoothing=0.0, chunk_size=4096):
+    def forward(ctx, vocab_parallel_logits, target, label_smoothing, chunk_size, tp_group):
         """Chunked forward pass.
 
         Args:
@@ -325,25 +318,26 @@ class _VocabParallelCrossEntropyChunked(torch.autograd.Function):
 
         # Vocab range is the same for every chunk; compute once
         get_vocab_range = VocabUtility.vocab_range_from_per_partition_vocab_size
-        rank = get_tensor_model_parallel_rank()
-        world_size = get_tensor_model_parallel_world_size()
+        ctx.tp_group = tp_group
+        rank = tp_group.rank()
+        world_size = tp_group.size()
         vocab_start_index, vocab_end_index = get_vocab_range(partition_vocab_size, rank, world_size)
 
         # Process sequence in chunks
         for start in range(0, seq_len, chunk_size):
             end = min(start + chunk_size, seq_len)
 
-            # fp32 chunk lives only inside this iteration (~1 GiB for chunk=4096)
             _, chunk_loss, _, _ = _VocabParallelCrossEntropyChunked._run_chunk_forward(
                 vocab_parallel_logits[start:end],
                 target[start:end],
                 vocab_start_index,
                 vocab_end_index,
                 label_smoothing,
+                tp_group,
             )
 
             loss[start:end] = chunk_loss
-            # chunk tensors go out of scope here and are freed
+            del chunk_loss
 
         # Save only the bf16 input for backward recomputation (not fp32 softmax)
         ctx.save_for_backward(vocab_parallel_logits, target)
@@ -385,6 +379,7 @@ class _VocabParallelCrossEntropyChunked(torch.autograd.Function):
                     vocab_start_index,
                     vocab_end_index,
                     label_smoothing,
+                    ctx.tp_group,
                 )
             )
 
@@ -412,14 +407,13 @@ class _VocabParallelCrossEntropyChunked(torch.autograd.Function):
                 )
 
             grad_input[start:end] = chunk_grad_input
-            # softmax and intermediate tensors freed here
+            del softmax, grad_2d, chunk_grad_input
 
-        # Return gradients for (vocab_parallel_logits, target, label_smoothing, chunk_size)
-        return grad_input, None, None, None
+        return grad_input, None, None, None, None
 
 
 def vocab_parallel_cross_entropy_chunked(
-    vocab_parallel_logits, target, label_smoothing=0.0, chunk_size=4096
+    vocab_parallel_logits, target, label_smoothing=0.0, chunk_size=4096, tp_group=None
 ):
     """Chunked version of vocab_parallel_cross_entropy with lower peak memory.
 
@@ -432,19 +426,20 @@ def vocab_parallel_cross_entropy_chunked(
         target               : [seq_len, batch], int64
         label_smoothing      : float in [0.0, 1.0), default 0.0
         chunk_size           : sequence positions per chunk (default 4096).
-                               Smaller values reduce peak memory further but
-                               increase the number of all-reduce calls.
+        tp_group             : tensor parallel group, defaulting to Megatron's TP group.
 
     Returns:
         loss: [seq_len, batch], fp32
 
-    Memory (seq=28672, batch=1, vocab/TP=62080):
-        Original : ~10.5 GiB peak
-        chunk=4096: ~4.4 GiB peak  (58% reduction)
-        chunk=8192: ~5.4 GiB peak  (49% reduction)
+    This only bounds the FP32 CE workspace. To avoid full logits, chunk
+    the hidden states before projecting them to the vocabulary.
     """
+    if chunk_size <= 0:
+        raise ValueError("chunk_size must be positive")
+    if tp_group is None:
+        tp_group = get_tensor_model_parallel_group()
     return _VocabParallelCrossEntropyChunked.apply(
-        vocab_parallel_logits, target, label_smoothing, chunk_size
+        vocab_parallel_logits, target, label_smoothing, chunk_size, tp_group
     )
 
 

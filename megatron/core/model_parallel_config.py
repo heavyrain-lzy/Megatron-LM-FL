@@ -242,21 +242,24 @@ class ModelParallelConfig:
        from Transformer Engine library is used. Defaults to 'native'.
     """
 
+    mask_aware_cross_entropy: bool = False
+    """Project only nonzero loss-mask positions. Masked per-token losses become zero."""
+
+    sft_loss_strategy: Literal["standard", "adaptive", "grad_in_forward", "tiled", "legacy"] = (
+        "standard"
+    )
+    """Opt-in GPT head strategy. Standard keeps the configured CE and optional chunking."""
+
+    cross_entropy_workspace_mb: int = 1024
+    """Adaptive target in MiB for per-chunk logits and CE intermediates, excluding gradients."""
+
     chunked_cross_entropy: bool = False
-    """If True, compute vocab parallel cross entropy in chunks along the sequence
-       dimension to reduce peak memory usage. Each chunk is converted to fp32,
-       used, and freed before the next chunk is processed. The backward pass
-       recomputes the softmax per chunk (activation recompute style) instead of
-       storing the full fp32 softmax from the forward pass.
-       Cannot be used together with cross_entropy_loss_fusion.
-       Defaults to False.
+    """Chunk GPT hidden states before the LM head and recompute each chunk in backward.
+    Uses the configured cross entropy backend, including fused CE, inside each chunk.
     """
 
     cross_entropy_chunk_size: int = 4096
-    """Number of sequence positions processed per chunk when chunked_cross_entropy
-       is enabled. Smaller values reduce peak memory further at the cost of more
-       all-reduce calls. Defaults to 4096.
-    """
+    """Local sequence rows per projection when chunked_cross_entropy is enabled."""
 
     tp_comm_overlap_disable_qkv: bool = False
     """
@@ -450,6 +453,21 @@ class ModelParallelConfig:
         See https://docs.python.org/3/library/dataclasses.html#post-init-processing for more
         details.
         """
+        if self.sft_loss_strategy not in (
+            "standard",
+            "adaptive",
+            "grad_in_forward",
+            "tiled",
+            "legacy",
+        ):
+            raise ValueError("Unknown sft_loss_strategy")
+        if self.sft_loss_strategy == "adaptive" and self.cross_entropy_workspace_mb <= 0:
+            raise ValueError("cross_entropy_workspace_mb must be positive")
+        if (
+            self.chunked_cross_entropy or self.sft_loss_strategy != "standard"
+        ) and self.cross_entropy_chunk_size <= 0:
+            raise ValueError("cross_entropy_chunk_size must be positive")
+
         if self.sequence_parallel:
             if self.tensor_model_parallel_size <= 1:
                 raise ValueError("Cannot use sequence parallelism without tensor parallelism")

@@ -20,6 +20,7 @@ from megatron.core.models.common.embeddings.rotary_pos_embedding import (
     RotaryEmbedding,
 )
 from megatron.core.models.common.language_module.language_module import LanguageModule
+from megatron.core.models.gpt.chunked_loss import compute_sft_head_loss
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
     FineGrainedActivationOffloadingInterface as off_interface,
@@ -746,6 +747,19 @@ class GPTModel(LanguageModule):
                 compute_language_model_loss=self.compute_language_model_loss,
                 scale_logits=self._scale_logits,
                 config=self.config,
+            )
+
+        if (
+            labels is not None
+            and not in_inference_mode
+            and (
+                self.config.chunked_cross_entropy
+                or self.config.sft_loss_strategy != "standard"
+                or (self.config.mask_aware_cross_entropy and loss_mask is not None)
+            )
+        ):
+            return compute_sft_head_loss(
+                self, hidden_states, labels, loss_mask, output_weight, runtime_gather_output
             )
 
         if (
