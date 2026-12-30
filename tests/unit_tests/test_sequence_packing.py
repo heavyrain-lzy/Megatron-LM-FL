@@ -799,6 +799,8 @@ def test_get_batch_on_this_rank_for_sequence_packing(tp, pp, cp, dynamic_cp, loc
         (2, 4, 1, None, "dp_balanced"),
         (2, 2, 1, None, "dp_balanced"),
         (1, 4, 1, 4, "dp_balanced"),
+        (1, 2, 2, None, "window_balanced"),
+        (2, 2, 1, 2, "window_balanced"),
         (1, 1, 8, None, "default_dynamic_cp"),
         (2, 1, 4, None, "default_dynamic_cp"),
         (1, 2, 4, None, "default_dynamic_cp"),

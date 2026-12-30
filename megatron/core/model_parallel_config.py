@@ -189,11 +189,38 @@ class ModelParallelConfig:
     min_dynamic_context_parallel_size: int = 1
     """Minimum CP group size used by dynamic context parallelism."""
 
-    sequence_packing_scheduler: Optional[Literal['dp_balanced', 'default_dynamic_cp']] = None
+    sequence_packing_scheduler: Optional[
+        Literal["dp_balanced", "default_dynamic_cp", "window_balanced"]
+    ] = None
     """
     Scheduler for sequence packing and dynamic context parallel.
     dp_balanced: DP-balanced scheduler for sequence packing.
     default_dynamic_cp: Packing-aware scheduler with per-microbatch CP group sizes.
+    window_balanced: Static-CP window packing with similar-cost microbatches
+        grouped into the same update.
+    """
+
+    packing_bin_strategy: Literal['bfd', 'bfd_replica', 'bfd_refine', 'bfd_pipeline'] = 'bfd'
+    """Window assignment strategy. All variants start with BFD. 'bfd_pipeline'
+    uses its aligned bin count for a longest-first redistribution attempt and
+    spreads complete microbatch groups evenly over the updates.
+    """
+
+    packing_cost_model: str = 'auto'
+    """Cost model used by window_balanced sequence packing.
+
+    'full_attention' scores causal attention, 'dense_transformer' adds dense
+    projection and MLP work, and 'dsv4_hybrid' scores the DSv4 MLA + NSA + MoE
+    architecture. 'dsv4_contiguous' models packed CP query intervals explicitly.
+    'auto' selects full_attention or dsv4_hybrid from the model.
+    Unrecognised names are rejected when the scheduler is constructed.
+    """
+
+    packing_window_steps: int = 1
+    """Number of consecutive training steps (N) covered by one window_balanced
+    scheduling pass. The planner returns one batch per step but can vary the
+    number of sequences and packed microbatches per step. Values > 1 are only
+    valid with the window_balanced scheduler.
     """
 
     pad_packed_seq_alignment: int | Literal['max'] | None = None
@@ -629,6 +656,17 @@ class ModelParallelConfig:
                 "dynamic_context_parallel=True"
             )
 
+        if self.packing_bin_strategy not in ("bfd", "bfd_replica", "bfd_refine", "bfd_pipeline"):
+            raise ValueError(f"Unknown packing_bin_strategy: {self.packing_bin_strategy}")
+        if self.packing_window_steps < 1:
+            raise ValueError("packing_window_steps must be >= 1")
+        if self.sequence_packing_scheduler != "window_balanced" and (
+            self.packing_window_steps != 1
+            or self.packing_bin_strategy != "bfd"
+            or self.packing_cost_model != "auto"
+        ):
+            raise ValueError("Non-default packing options require the window_balanced scheduler")
+
         if self.pad_packed_seq_alignment is not None:
             if self.pad_packed_seq_alignment != 'max':
                 try:
@@ -751,7 +789,7 @@ class ModelParallelConfig:
                 )
 
         if self.sequence_packing_scheduler is not None:
-            supported_schedulers = ['dp_balanced', 'default_dynamic_cp']
+            supported_schedulers = ['dp_balanced', 'default_dynamic_cp', 'window_balanced']
             if self.sequence_packing_scheduler not in supported_schedulers:
                 raise ValueError(
                     f"Unsupported scheduler: {self.sequence_packing_scheduler}. "

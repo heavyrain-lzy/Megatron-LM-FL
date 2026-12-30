@@ -45,7 +45,7 @@ from megatron.core import mpu, tensor_parallel
 
 # First-party.
 from megatron.core._rank_utils import safe_get_rank, safe_get_world_size
-from megatron.core.datasets.data_schedule import wrap_data_iterator
+from megatron.core.datasets.data_schedule import WindowPackingState, wrap_data_iterator
 from megatron.core.distributed import DistributedDataParallel as DDP
 from megatron.core.distributed import (
     DistributedDataParallelConfig,
@@ -3198,6 +3198,7 @@ def train_step(
     ] = None,
     p2p_communicator: Optional[P2PCommunicator] = None,
     tensor_metric_observer: _TensorMetricObserverCallback | None = None,
+    window_packing_state: WindowPackingState | None = None,
 ):
     """Single training step.
 
@@ -3308,6 +3309,12 @@ def train_step(
                     config,
                     get_num_microbatches(),
                     pg_collection=get_attr_wrapped_model(model[0], "pg_collection"),
+                    window_state=window_packing_state,
+                    max_window_steps=(
+                        cfg.train.train_iters - iteration
+                        if cfg.train.train_iters and iteration is not None
+                        else None
+                    ),
                 )
                 set_seqlen_stats_in_iteration(
                     total_real_tokens_in_batch,
@@ -5049,6 +5056,28 @@ def train(
             cfg.train.train_samples and train_state.consumed_train_samples >= cfg.train.train_samples
         )
 
+    window_packing_state = None
+    if (
+        getattr(config, "sequence_packing_scheduler", None) == "window_balanced"
+        and config.packing_window_steps > 1
+    ):
+        if (
+            cfg.train.step_batch_size_schedule is not None
+            or cfg.train.rampup_batch_size is not None
+            or not cfg.train.train_iters
+            or cfg.train.train_samples
+        ):
+            raise ValueError("Multi-step packing requires a fixed batch size and --train-iters")
+        if get_rerun_state_machine().get_mode() != RerunMode.DISABLED:
+            raise ValueError("Multi-step packing currently requires --rerun-mode disabled")
+        if (
+            cfg.checkpoint.save
+            or cfg.checkpoint.non_persistent_save_interval
+            or (train_state.iteration and not cfg.checkpoint.finetune)
+        ):
+            raise ValueError("Multi-step packing does not yet support checkpoint save or resume")
+        window_packing_state = WindowPackingState()
+
     callback_manager.trigger("on_train_start")
 
     # Run training iterations till done.
@@ -5182,7 +5211,14 @@ def train(
             continue
 
         # The data hook may replace the iterator each iteration; the dataloader path keeps it.
-        train_data_iterator = next_train_iterator(iteration, train_data_iterator)
+        next_iterator = next_train_iterator(iteration, train_data_iterator)
+        if (
+            window_packing_state is not None
+            and window_packing_state.steps
+            and next_iterator is not train_data_iterator
+        ):
+            raise ValueError("Cannot replace the training iterator inside a packing window")
+        train_data_iterator = next_iterator
 
         if run_train_loop_without_updates:
             # Rollout-only: the data hook collected this iteration's rollouts; no optimizer step.
@@ -5242,6 +5278,7 @@ def train(
                     pg_collection=pg_collection,
                     p2p_communicator=p2p_communicator,
                     tensor_metric_observer=tensor_metric_observer,
+                    window_packing_state=window_packing_state,
                 )
                 ft_integration.on_training_step_end()
                 if _maybe_raise_workload_exception is not None and iteration != start_iteration:
@@ -5714,6 +5751,7 @@ def evaluate(
     if eval_iters is None:
         eval_iters = cfg.validation.eval_iters
 
+    window_packing_state = WindowPackingState()
     # Suspend packed-sequence FLOPs recording during evaluation so validation
     # micro-batches cannot leak into the next training iteration.
     with torch.no_grad(), _suspend_seqlen_stats_recording():
@@ -5736,6 +5774,8 @@ def evaluate(
                             config,
                             eval_num_microbatches,
                             pg_collection=eval_pgc,
+                            window_state=window_packing_state,
+                            max_window_steps=eval_iters - iteration + 1,
                         )
                     )
                 except StopIteration:

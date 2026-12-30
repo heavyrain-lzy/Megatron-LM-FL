@@ -1,6 +1,9 @@
 # Copyright (c) 2025 NVIDIA CORPORATION.  All rights reserved.
 
 import enum
+import heapq
+from bisect import bisect_right, insort
+from collections import deque
 from functools import partial
 from typing import Any, Callable, Dict, Optional, Sequence, Type
 
@@ -9,6 +12,8 @@ import torch
 from megatron.core.context_parallel import get_batches_on_this_cp_rank
 from megatron.core.context_parallel.groups import get_valid_dynamic_context_parallel_group_sizes
 from megatron.core.datasets.data_schedule_utils import (
+    _get_global_seqlens_and_ids,
+    _unpack_batch,
     align_sample_id_groups,
     broadcast_scalars,
     broadcast_tensor,
@@ -79,6 +84,54 @@ def _sanitize_thd_padding_values(batch: Dict[str, Any], padding_mask: torch.Tens
             f"({padding_mask.numel()}) before CP slicing."
         )
         batch[key] = tensor.masked_fill(padding_mask, pad_value)
+
+
+def _prepare_packing_pipeline(data_iterator, config, pp_group):
+    """Select one input stream and the fields needed by each local pipeline stage."""
+    is_first_pp = pp_group.rank() == 0
+    is_last_pp = pp_group.rank() == pp_group.size() - 1
+    vpp_size = config.virtual_pipeline_model_parallel_size or 1
+    mtp_on_this_pp = mtp_on_this_pipeline_rank(
+        layout=getattr(config, 'pipeline_model_parallel_layout', None),
+        mtp_num_layers=getattr(config, 'mtp_num_layers', None),
+        ignore_virtual=True,
+        pp_group=pp_group,
+        vp_size=vpp_size,
+    )
+
+    vpp_needs_data = None
+    if vpp_size > 1:
+        assert data_iterator is None or len(data_iterator) == vpp_size
+        if data_iterator is not None:
+            data_iterator = next(
+                (iterator for iterator in data_iterator if iterator is not None), None
+            )
+
+        vpp_needs_data = [False] * vpp_size
+        if is_first_pp:
+            vpp_needs_data[0] = True
+        if is_last_pp:
+            vpp_needs_data[-1] = True
+        if mtp_on_this_pp:
+            for vp_stage in range(vpp_size):
+                if mtp_on_this_pipeline_rank(
+                    layout=getattr(config, 'pipeline_model_parallel_layout', None),
+                    mtp_num_layers=getattr(config, 'mtp_num_layers', None),
+                    ignore_virtual=False,
+                    vp_stage=vp_stage,
+                    pp_group=pp_group,
+                    vp_size=vpp_size,
+                ):
+                    vpp_needs_data[vp_stage] = True
+
+    # Retain only fields consumed on this PP rank. Metadata used by the
+    # scheduler remains on every stage; MTP stages require both sides.
+    keys_to_keep = {'original_seq_len', 'padded_seq_len'}
+    if is_first_pp or mtp_on_this_pp:
+        keys_to_keep.update(('tokens', 'position_ids'))
+    if is_last_pp or mtp_on_this_pp:
+        keys_to_keep.update(('labels', 'loss_mask'))
+    return data_iterator, keys_to_keep, vpp_needs_data
 
 
 class BasePackingScheduler:
@@ -267,41 +320,9 @@ class DpBalancedScheduler(BasePackingScheduler):
             seqlen_squared_sum_this_global_batch: Sum of squared real seqlens for FLOPs.
         """
 
-        is_first_pp = pp_group.rank() == 0
-        is_last_pp = pp_group.rank() == pp_group.size() - 1
-        vpp_size = config.virtual_pipeline_model_parallel_size or 1
-        mtp_on_this_pp = mtp_on_this_pipeline_rank(
-            layout=getattr(config, 'pipeline_model_parallel_layout', None),
-            mtp_num_layers=getattr(config, 'mtp_num_layers', None),
-            ignore_virtual=True,
-            pp_group=pp_group,
-            vp_size=vpp_size,
+        data_iterator, keys_to_keep, vpp_needs_data = _prepare_packing_pipeline(
+            data_iterator, config, pp_group
         )
-
-        vpp_needs_data = None
-        if vpp_size > 1:
-            assert data_iterator is None or len(data_iterator) == vpp_size
-            if data_iterator is not None:
-                data_iterator = next(
-                    (iterator for iterator in data_iterator if iterator is not None), None
-                )
-
-            vpp_needs_data = [False] * vpp_size
-            if is_first_pp:
-                vpp_needs_data[0] = True
-            if is_last_pp:
-                vpp_needs_data[-1] = True
-            if mtp_on_this_pp:
-                for vp_stage in range(vpp_size):
-                    if mtp_on_this_pipeline_rank(
-                        layout=getattr(config, 'pipeline_model_parallel_layout', None),
-                        mtp_num_layers=getattr(config, 'mtp_num_layers', None),
-                        ignore_virtual=False,
-                        vp_stage=vp_stage,
-                        pp_group=pp_group,
-                        vp_size=vpp_size,
-                    ):
-                        vpp_needs_data[vp_stage] = True
 
         # Only TP rank 0 reads data, so a rank that runs out must tell the others
         # before any collective; otherwise they block in the broadcasts and gathers below.
@@ -340,13 +361,6 @@ class DpBalancedScheduler(BasePackingScheduler):
                 for key in self.get_required_sample_keys():
                     assert key in sample, f"Batch missing required key {key}"
 
-            # Retain only fields consumed on this PP rank. Metadata used by the
-            # scheduler remains on every stage; MTP stages require both sides.
-            keys_to_keep = {'original_seq_len', 'padded_seq_len'}
-            if is_first_pp or mtp_on_this_pp:
-                keys_to_keep.update(('tokens', 'position_ids'))
-            if is_last_pp or mtp_on_this_pp:
-                keys_to_keep.update(('labels', 'loss_mask'))
             for sample in batch:
                 for key in list(sample):
                     if key not in keys_to_keep:
@@ -434,6 +448,7 @@ class PackingSchedulerEnum(enum.Enum):
 
     DP_BALANCED = "dp_balanced"
     DEFAULT_DYNAMIC_CP = "default_dynamic_cp"
+    WINDOW_BALANCED = "window_balanced"
 
 
 class DefaultDynamicCPScheduler(DpBalancedScheduler):
@@ -493,14 +508,482 @@ class DefaultDynamicCPScheduler(DpBalancedScheduler):
         return sample_id_groups
 
 
+class WindowPackingState:
+    """Pending packed steps owned by one training or evaluation loop."""
+
+    def __init__(self) -> None:
+        self.steps = deque()
+        self.num_source_microbatches = None
+
+
+class WindowBalancedScheduler(BasePackingScheduler):
+    """Pack a window into as few DP-aligned microbatches as practical.
+
+    Group similar-cost bins across DP, then put neighboring microbatch
+    rounds into the same update to avoid mixing very heavy and light rounds.
+    The scheduler does not simulate pipeline dependencies.
+    """
+
+    def __init__(
+        self,
+        *args,
+        window_steps=1,
+        cost_model=None,
+        state=None,
+        strategy="bfd",
+        pp_size=1,
+        **kwargs,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        if window_steps < 1:
+            raise ValueError(f"window_steps must be >= 1, got {window_steps}")
+        self.window_steps = window_steps
+        self.is_dynamic_cp = False
+        self.state = state if state is not None else WindowPackingState()
+        if cost_model is None:
+            from megatron.core.datasets.cost_models import FullAttentionCostModel
+
+            cost_model = FullAttentionCostModel()
+        self.cost_model = cost_model
+        self.pp_size = pp_size
+        self.strategy = strategy
+
+    def plan_window(self, lengths: dict[int, int], n_steps: int | None = None):
+        """Return [update][round][DP×CP rank][document ID] without routing tensors."""
+        return self._assign_window(self._bfd_pack(lengths.items()), lengths, n_steps)
+
+    def _physical_length(self, length):
+        return get_packed_sequence_length(length, self.cp_size, self.pad_sequences)
+
+    def _bfd_pack(self, id_seqlens):
+        """Best-fit decreasing with a hard physical capacity."""
+        capacity = self.max_seqlen_per_dp_cp_rank * self.cp_size
+        bins = []
+        # Ordered by occupancy, then earliest bin first when searching from the right.
+        available = []
+        for gid, length in sorted(id_seqlens, key=lambda item: -item[1]):
+            length = self._physical_length(length)
+            if length > capacity:
+                raise ValueError(
+                    f"Sample {gid} physical length {length} exceeds capacity {capacity}"
+                )
+            pos = bisect_right(available, (capacity - length, 0))
+            if pos:
+                occupied, neg_index = available.pop(pos - 1)
+                index = -neg_index
+            else:
+                occupied, index = 0, len(bins)
+                bins.append([])
+            bins[index].append(gid)
+            if self.max_num_seqs is None or len(bins[index]) < self.max_num_seqs:
+                insort(available, (occupied + length, -index))
+        return bins
+
+    def _bin_cost(self, gids, lengths):
+        seqlens = [lengths[gid] for gid in gids]
+        # Every CP sibling processes the same bin. Score it by the slowest
+        # estimated sibling instead of assigning bins to individual CP lanes.
+        return max(
+            self.cost_model.bin_cost(seqlens, rank, self.cp_size) for rank in range(self.cp_size)
+        )
+
+    @staticmethod
+    def _step_boundaries(block_highs, block_lows, n_steps, min_blocks=1):
+        """Minimize the worst relative microbatch cost spread over contiguous steps."""
+        n_blocks = len(block_highs)
+        if n_steps == 1:
+            return [0, n_blocks]
+        if n_steps == n_blocks:
+            return list(range(n_blocks + 1))
+
+        previous = [0.0] + [float('inf')] * n_blocks
+        cuts = []
+        for step in range(1, n_steps + 1):
+            current = [float('inf')] * (n_blocks + 1)
+            predecessors = [0] * (n_blocks + 1)
+            for end in range(step * min_blocks, n_blocks - (n_steps - step) * min_blocks + 1):
+                low = block_lows[end - 1]
+                best = (float('inf'), float('inf'))
+                for start in range((step - 1) * min_blocks, end - min_blocks + 1):
+                    high = block_highs[start]
+                    spread = 1.0 - low / high if high > 0 else 0.0
+                    score = (max(previous[start], spread), abs((end - start) * n_steps - n_blocks))
+                    if score < best:
+                        best = score
+                        predecessors[end] = start
+                current[end] = best[0]
+            cuts.append(predecessors)
+            previous = current
+
+        boundaries = [n_blocks]
+        for predecessors in reversed(cuts):
+            boundaries.append(predecessors[boundaries[-1]])
+        return boundaries[::-1]
+
+    def _balance_pipeline_bins(self, bins, lengths, target):
+        """Try longest-processing-time first with a fixed, already aligned bin budget.
+
+        Give the next longest document to the least occupied available bin.
+        Fall back to BFD if a document cannot fit. No extra microbatch is allowed.
+        """
+        capacity = self.max_seqlen_per_dp_cp_rank * self.cp_size
+        assigned = [[] for _ in range(target)]
+        queue = [(0, i) for i in range(target)]
+        documents = (gid for gids in bins for gid in gids)
+        for gid in sorted(documents, key=lambda g: -lengths[g]):
+            occupied, index = heapq.heappop(queue)
+            occupied += self._physical_length(lengths[gid])
+            if occupied > capacity:
+                return bins
+            assigned[index].append(gid)
+            if self.max_num_seqs is None or len(assigned[index]) < self.max_num_seqs:
+                heapq.heappush(queue, (occupied, index))
+        return assigned
+
+    def _assign_window(self, bins, lengths, n_steps=None):
+        n_steps = self.window_steps if n_steps is None else n_steps
+        vpp_group_size = self.microbatch_group_size_per_vp_stage or 1
+        # One round consumes one bin per DP replica. Cut only after full VPP groups.
+        # Static CP siblings share a bin, so CP size is not a bin-count multiplier.
+        width = self.dp_size * vpp_group_size
+        target = max(n_steps, (len(bins) + width - 1) // width) * width
+        if target > len(lengths):
+            raise ValueError(
+                f"Cannot build {n_steps} nonempty updates with DP/VPP alignment: "
+                f"need {target} bins but have only {len(lengths)} sequences."
+            )
+        if self.strategy == 'bfd_pipeline':
+            bins = self._balance_pipeline_bins(bins, lengths, target)
+        bins = list(bins)
+        # Split the heaviest *splittable* bin; choose the document boundary nearest
+        # half its physical tokens. This preserves capacity, not equal execution time.
+        costs = [self._bin_cost(gids, lengths) for gids in bins]
+        if len(bins) < target:
+            # Break cost ties by original bin index, as in a stable linear scan.
+            candidates = [(-costs[i], i) for i, gids in enumerate(bins) if len(gids) > 1]
+            heapq.heapify(candidates)
+        while len(bins) < target:
+            _, src = heapq.heappop(candidates)
+            gids = bins[src]
+            sizes = [self._physical_length(lengths[gid]) for gid in gids]
+            total = sum(sizes)
+            prefix = 0
+            best_error, cut = total + 1, 1
+            for j, size in enumerate(sizes[:-1], start=1):
+                prefix += size
+                error = abs(2 * prefix - total)
+                if error < best_error:
+                    best_error, cut = error, j
+            bins[src] = gids[:cut]
+            bins.append(gids[cut:])
+            # Only these two bins can have a different bottleneck CP lane.
+            costs[src] = self._bin_cost(bins[src], lengths)
+            costs.append(self._bin_cost(bins[-1], lengths))
+            for i in (src, len(bins) - 1):
+                if len(bins[i]) > 1:
+                    heapq.heappush(candidates, (-costs[i], i))
+
+        ranked = sorted(zip(costs, bins), key=lambda item: item[0], reverse=True)
+        replica_aware = self.strategy in ('bfd_replica', 'bfd_refine', 'bfd_pipeline')
+        blocks = len(ranked) // width
+        if self.strategy == 'bfd_pipeline':
+            # Maximize the minimum number of rounds and cut only between VPP groups.
+            boundaries = [i * blocks // n_steps for i in range(n_steps + 1)]
+        else:
+            # By default bound the round maxima. Replica-aware cuts also include
+            # the lightest bin and prefer enough groups to fill the pipeline.
+            low_offset = 1 if replica_aware else self.dp_size
+            block_highs = [ranked[i][0] for i in range(0, len(ranked), width)]
+            block_lows = [ranked[i - low_offset][0] for i in range(width, len(ranked) + 1, width)]
+            min_blocks = 1
+            if replica_aware:
+                min_blocks = min(
+                    (self.pp_size + vpp_group_size - 1) // vpp_group_size, blocks // n_steps
+                )
+            boundaries = self._step_boundaries(block_highs, block_lows, n_steps, min_blocks)
+        steps = []
+        for start, end in zip(boundaries, boundaries[1:]):
+            rounds = []
+            loads = [0.0] * self.dp_size
+            first = None
+            for offset in range(start * width, end * width, self.dp_size):
+                row = ranked[offset : offset + self.dp_size]
+                if replica_aware and first is not None:
+                    # All previous rows dominate this row. Thus first[d] and
+                    # row[d] are the exact extrema for replica d so far.
+                    by_load = sorted(range(self.dp_size), key=lambda d: (loads[d], d))
+                    balanced = list(row)
+                    for d, item in zip(by_load, row):
+                        balanced[d] = item
+
+                    def score(candidate):
+                        totals = [v + item[0] for v, item in zip(loads, candidate)]
+                        dp_gap = 1 - min(totals) / max(totals) if max(totals) else 0.0
+                        time_gap = max(
+                            1 - item[0] / top if top else 0.0 for top, item in zip(first, candidate)
+                        )
+                        return max(dp_gap, time_gap), dp_gap + time_gap
+
+                    row = min((row, balanced, row[::-1]), key=score)
+                elif len(rounds) % 2:
+                    row = row[::-1]
+                if replica_aware:
+                    if first is None:
+                        first = [item[0] for item in row]
+                    loads = [v + item[0] for v, item in zip(loads, row)]
+                # Flatten (DP replica, CP lane); never assign distinct bins to siblings.
+                rounds.append([gids for _, gids in row for _ in range(self.cp_size)])
+            if self.strategy == 'bfd_refine':
+                rounds = self._refine_step(rounds, lengths)
+            steps.append(rounds)
+        return steps
+
+    def _refine_step(self, rounds, lengths):
+        """Bounded local search on actual (round, replica) slots, before tensor routing."""
+        cells = [gids for row in rounds for gids in row[:: self.cp_size]]
+        if len(cells) < 2:
+            return rounds
+        costs = [self._bin_cost(gids, lengths) for gids in cells]
+        sizes = {g: self._physical_length(lengths[g]) for gids in cells for g in gids}
+        used = [sum(sizes[g] for g in gids) for gids in cells]
+        cap = self.max_seqlen_per_dp_cp_rank * self.cp_size
+
+        def metrics():
+            def gap(values):
+                high = max(values)
+                return 1 - min(values) / high if high else 0.0
+
+            rows = [costs[i : i + self.dp_size] for i in range(0, len(costs), self.dp_size)]
+            lanes = list(zip(*rows))
+            return (
+                max(map(gap, rows)),
+                max(map(gap, lanes)),
+                gap(list(map(sum, lanes))),
+                sum(map(max, rows)),
+            )
+
+        for _ in range(2):
+            prior = metrics()
+            best, change = (max(prior[:3]), sum(prior[:3]), prior[3]), None
+            order = sorted(range(len(cells)), key=costs.__getitem__)
+            for src in order[-2:]:
+                for dst in order[:2]:
+                    if costs[src] <= costs[dst]:
+                        continue
+                    # Move one whole document, or swap two. Include small documents
+                    # even when neither bin has slack. Never slice tokens within a doc.
+                    for g in sorted(cells[src], key=sizes.__getitem__)[:4]:
+                        for h in [None, *sorted(cells[dst], key=sizes.__getitem__)[:4]]:
+                            if h is None and (
+                                len(cells[src]) == 1
+                                or self.max_num_seqs is not None
+                                and len(cells[dst]) >= self.max_num_seqs
+                            ):
+                                continue
+                            delta = sizes[g] - (sizes[h] if h is not None else 0)
+                            if used[src] - delta > cap or used[dst] + delta > cap:
+                                continue
+                            a = [x for x in cells[src] if x != g] + ([] if h is None else [h])
+                            b = [x for x in cells[dst] if x != h] + [g]
+                            old = costs[src], costs[dst]
+                            costs[src], costs[dst] = self._bin_cost(a, lengths), self._bin_cost(
+                                b, lengths
+                            )
+                            after = metrics()
+                            score = max(after[:3]), sum(after[:3]), after[3]
+                            if all(x <= y for x, y in zip(after, prior)) and score < best:
+                                best, change = score, (
+                                    src,
+                                    dst,
+                                    a,
+                                    b,
+                                    costs[src],
+                                    costs[dst],
+                                    delta,
+                                )
+                            costs[src], costs[dst] = old
+            if change is None:
+                break
+            src, dst, cells_a, cells_b, ca, cb, delta = change
+            cells[src], cells[dst] = cells_a, cells_b
+            costs[src], costs[dst] = ca, cb
+            used[src] -= delta
+            used[dst] += delta
+        return [
+            [gids for gids in cells[i : i + self.dp_size] for _ in range(self.cp_size)]
+            for i in range(0, len(cells), self.dp_size)
+        ]
+
+    def _materialize_window(self, flat_batch, n_steps, keys_to_keep, dp_group, dp_cp_group, dev):
+        """Gather lengths, schedule by ID, then route all fields once for the window."""
+        dcp_rank = dp_cp_group.rank()
+        # Preserve original prepacked SFT FLOPs metadata. It has no
+        # per-document breakdown; only the window total is exact there.
+        has_aggregate_stats = torch.tensor(
+            [any('packed_seqlen_stats' in s and 'cu_seqlens' in s for s in flat_batch)],
+            dtype=torch.int32,
+            device=dev,
+        )
+        if dp_group.size() > 1:
+            torch.distributed.all_reduce(has_aggregate_stats, group=dp_group)
+        aggregate_stats = (
+            get_global_real_seqlen_stats(flat_batch, dp_group, dev)
+            if has_aggregate_stats.item()
+            else None
+        )
+        flat_batch = _unpack_batch(flat_batch)
+        local_lengths = (
+            torch.cat([s['padded_seq_len'] for s in flat_batch]) if flat_batch else torch.empty(0)
+        )
+        global_id_seqlens, global_ids_this_rank, offsets, _ = _get_global_seqlens_and_ids(
+            local_lengths.to(dtype=torch.int32, device=dev), dp_group
+        )
+        seqlen_map = dict(global_id_seqlens)
+        real_lengths = None
+        if aggregate_stats is None:
+            local_real = (
+                torch.cat([s['original_seq_len'] for s in flat_batch])
+                if flat_batch
+                else torch.empty(0)
+            )
+            real_lengths = dict(
+                _get_global_seqlens_and_ids(local_real.to(dtype=torch.int32, device=dev), dp_group)[
+                    0
+                ]
+            )
+
+        for sample in flat_batch:
+            for key in list(sample):
+                if key not in keys_to_keep:
+                    del sample[key]
+
+        # Plan with IDs only; move the window payload once after assignment.
+        all_steps_groups = self.plan_window(seqlen_map, n_steps)
+        # Gather each field once for the entire window, not once per step.
+        all_groups = [mb for step in all_steps_groups for mb in step]
+        samples_this_rank = reroute_samples_to_dcp_ranks(
+            flat_batch,
+            global_ids_this_rank,
+            global_id_seqlens,
+            all_groups,
+            offsets,
+            dp_group,
+            dp_cp_group,
+            sample_keys=keys_to_keep,
+        )
+        for step_groups in all_steps_groups:
+            step_samples = build_packed_microbatches(
+                samples_this_rank, step_groups, dcp_rank, dev, is_dynamic_cp=False
+            )
+            if real_lengths is not None:
+                lengths = [
+                    real_lengths[gid]
+                    for mb in step_groups
+                    for gids in mb[:: self.cp_size]
+                    for gid in gids
+                ]
+                stats = float(sum(lengths)), float(sum(length * length for length in lengths))
+            else:
+                stats = tuple(stat / n_steps for stat in aggregate_stats)
+            yield step_samples, len(step_groups), *stats
+
+    def run(
+        self,
+        data_iterator,
+        num_microbatches: int,
+        dp_group,
+        tp_group,
+        pp_group,
+        dp_cp_group,
+        dev,
+        config,
+    ):
+        """Materialize a window once, then return one update per call."""
+        state = self.state
+        if state.steps and state.num_source_microbatches != num_microbatches:
+            raise ValueError("Source batch size changed inside a pending packing window")
+        data_iterator, keys_to_keep, vpp_needs_data = _prepare_packing_pipeline(
+            data_iterator, config, pp_group
+        )
+
+        if not state.steps:
+            # Non-data ranks contribute the requested count, not zero.
+            available = self.window_steps
+            flat_batch = []
+            if data_iterator is not None:
+                available = 0
+                for _ in range(self.window_steps):
+                    try:
+                        items = [next(data_iterator) for _ in range(num_microbatches)]
+                    except StopIteration:
+                        break
+                    for item in items:
+                        flat_batch.extend(
+                            dict(sample) for sample in (item if isinstance(item, list) else [item])
+                        )
+                    available += 1
+
+            complete_steps = torch.tensor([available], dtype=torch.int32, device=dev)
+            # Synchronize EOF before any data-plane collective. A shorter window
+            # is supported only when all data streams have the same complete prefix.
+            negative_available = (
+                -complete_steps if data_iterator is not None else torch.zeros_like(complete_steps)
+            )
+            counts = torch.stack((complete_steps, negative_available))
+            for group in (tp_group, dp_cp_group, pp_group):
+                if group.size() > 1:
+                    torch.distributed.all_reduce(
+                        counts, op=torch.distributed.ReduceOp.MIN, group=group
+                    )
+            n_steps, negative_max = counts.flatten().tolist()
+            if n_steps != -negative_max:
+                raise ValueError(
+                    "Packing iterators ended at different update boundaries across ranks"
+                )
+            if not n_steps:
+                raise StopIteration
+
+            state.num_source_microbatches = num_microbatches
+            if data_iterator is not None:
+                assert tp_group.rank() == 0
+                state.steps.extend(
+                    self._materialize_window(
+                        flat_batch, n_steps, keys_to_keep, dp_group, dp_cp_group, dev
+                    )
+                )
+            else:
+                state.steps.extend([(None, None, None, None)] * n_steps)
+
+        new_samples, num_micro_batches, seqlen_sum, seqlen_sq_sum = state.steps.popleft()
+
+        # Broadcast schedule shape + FLOPs metadata within TP group
+        num_micro_batches, seqlen_sum, seqlen_sq_sum = broadcast_scalars(
+            [num_micro_batches, seqlen_sum, seqlen_sq_sum], tp_group, dev
+        )
+        num_micro_batches = int(num_micro_batches)
+
+        new_data_iterator = create_data_iterator(
+            new_samples, tp_group, config, vpp_needs_data=vpp_needs_data, is_dynamic_cp=False
+        )
+
+        return new_data_iterator, num_micro_batches, seqlen_sum, seqlen_sq_sum
+
+
 scheduler_map: Dict[PackingSchedulerEnum, Type[BasePackingScheduler]] = {
     PackingSchedulerEnum.DP_BALANCED: DpBalancedScheduler,
     PackingSchedulerEnum.DEFAULT_DYNAMIC_CP: DefaultDynamicCPScheduler,
+    PackingSchedulerEnum.WINDOW_BALANCED: WindowBalancedScheduler,
 }
 
 
 def wrap_data_iterator(
-    data_iterator, config, num_microbatches, pg_collection: ProcessGroupCollection
+    data_iterator,
+    config,
+    num_microbatches,
+    pg_collection: ProcessGroupCollection,
+    *,
+    window_state: WindowPackingState | None = None,
+    max_window_steps: int | None = None,
 ):
     """
     A wrapper function that wraps around an existing data_iterator
@@ -510,6 +993,8 @@ def wrap_data_iterator(
         data_iterator: The original data_iterator to wrap around
         config: The config object containing the max_seqlen_per_dp_cp_rank
         pg_collection: Caller-owned process groups; must define dp_cp, dp, tp, and pp.
+        window_state: Persistent state for this input stream when scheduling multiple steps.
+        max_window_steps: Remaining updates available to the caller.
     """
 
     # GTP_remat peers consume distinct samples, so packing must span them like the rest of DP.
@@ -539,10 +1024,26 @@ def wrap_data_iterator(
             raise ValueError("pg_collection.dynamic_cp is required for dynamic CP scheduling")
         scheduler_kwargs['cp_group_sizes'] = tuple(pg_collection.dynamic_cp)
 
+    if scheduler_type == PackingSchedulerEnum.WINDOW_BALANCED:
+        from megatron.core.datasets.cost_models import build_cost_model
+
+        window_steps = getattr(config, 'packing_window_steps', 1)
+        if max_window_steps is not None:
+            window_steps = min(window_steps, max_window_steps)
+        if window_steps > 1 and window_state is None:
+            raise ValueError('Multi-step packing requires caller-owned window state')
+        scheduler_kwargs.update(
+            window_steps=window_steps,
+            state=window_state,
+            strategy=getattr(config, "packing_bin_strategy", "bfd"),
+            pp_size=pp_group.size(),
+        )
+        scheduler_kwargs['cost_model'] = build_cost_model(config)
+
     capacity = config.max_seqlen_per_dp_cp_rank
     alignment, pad_enabled = get_packed_sequence_alignment(config, tp_group.size())
     scheduler_kwargs['pad_sequences'] = pad_enabled
-    if scheduler_type == PackingSchedulerEnum.DP_BALANCED:
+    if scheduler_type in (PackingSchedulerEnum.DP_BALANCED, PackingSchedulerEnum.WINDOW_BALANCED):
         metadata_capacity = getattr(config, "cuda_graph_thd_max_packed_sequences", None)
         if metadata_capacity is not None:
             # Main's implicit MXFP8 alignment can append a dummy document too.

@@ -2393,6 +2393,9 @@ def _add_network_size_args(parser):
         "dynamic_context_parallel",
         "min_dynamic_context_parallel_size",
         "sequence_packing_scheduler",
+        "packing_cost_model",
+        "packing_window_steps",
+        "packing_bin_strategy",
         # internal/derived: controlled only via --tensor-parallel-num-weight-shards
         "gtp_weight_remat_size",
         # internal/derived: controlled only via --expert-tensor-parallel-num-weight-shards
@@ -3181,7 +3184,19 @@ def _add_distributed_args(parser):
     group.add_argument('--min-dynamic-context-parallel-size', type=int, default=1,
                        help='Minimum runtime CP group size used by dynamic CP.')
     group.add_argument('--sequence-packing-scheduler', type=str, default=None,
-                       choices=['dp_balanced', 'default_dynamic_cp'])
+                       choices=['dp_balanced', 'default_dynamic_cp', 'window_balanced'])
+    group.add_argument(
+        '--packing-cost-model', default='auto',
+        choices=['auto', 'full_attention', 'dense_transformer', 'dsv4_hybrid', 'dsv4_contiguous'],
+        help='Estimate packed bin cost for window_balanced. Auto infers the model from config.',
+    )
+    group.add_argument(
+        '--packing-bin-strategy', default='bfd',
+        choices=['bfd', 'bfd_replica', 'bfd_refine', 'bfd_pipeline'],
+        help='Window assignment policy. Use bfd_pipeline to balance DP loads and PP rounds.',
+    )
+    group.add_argument('--packing-window-steps', type=int, default=1,
+                       help='Number of steps per window_balanced scheduling pass (N >= 1).')
     group.add_argument('--pad-packed-seq-alignment', default=None,
                        help="Pad packed THD inputs to a CP-local multiple or 'max'. "
                        "MXFP8 additionally aligns to 32 tokens after SP sharding.")
