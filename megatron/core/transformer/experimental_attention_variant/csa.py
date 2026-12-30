@@ -655,11 +655,28 @@ class Compressor(MegatronModule):
         kv, score = self._project(x)
         kv = kv.reshape(total_comp, ratio, 1, -1)
         score = score.reshape(total_comp, ratio, 1, -1) + self.ape.view(1, ratio, 1, -1)
-        if self.overlap:
-            is_first = compressed_group_ids == 0
-            kv = self._overlap_transform_thd(kv, is_first, fill_value=0)
-            score = self._overlap_transform_thd(score, is_first, fill_value=float("-inf"))
-        compressed = _pool_compressor_values(kv, score, x.dtype)
+        if (
+            self.overlap
+            and self.config.csa_fused_overlap_pool
+            and kv.is_cuda
+            and self.head_dim in (128, 512)
+            and kv.dtype in (torch.bfloat16, torch.float16, torch.float32)
+            and score.dtype == torch.float32
+            and kv.is_contiguous()
+            and score.is_contiguous()
+            and total_comp > 0
+        ):
+            from megatron.core.fusions.fused_csa_pool import fused_csa_pool
+
+            compressed = fused_csa_pool(
+                kv.squeeze(2), score.squeeze(2), compressed_group_ids == 0
+            ).unsqueeze(1).to(x.dtype)
+        else:
+            if self.overlap:
+                is_first = compressed_group_ids == 0
+                kv = self._overlap_transform_thd(kv, is_first, fill_value=0)
+                score = self._overlap_transform_thd(score, is_first, fill_value=float("-inf"))
+            compressed = _pool_compressor_values(kv, score, x.dtype)
         compressed = apply_module(self.norm)(compressed)
         if self.config.apply_rope_fusion:
             cos, sin = self.rotary_pos_emb.get_cached_cos_sin(
