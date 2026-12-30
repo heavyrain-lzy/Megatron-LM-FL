@@ -11,6 +11,9 @@ Megatron-LM and Megatron Core
 
 <div align="left">
 
+> **[Balanced Data Loader · 变长 SFT 的 PP×DP 均衡](docs/window_balanced_scheduler/README.md)**
+> 本分支提供静态 CP 窗口调度、GPT 与 DSv4 实验及重放脚本。Dynamic CP 联合调度列为后续方向。
+
 ## About
 
 This repository contains two components: **Megatron-LM** and **Megatron Core**.

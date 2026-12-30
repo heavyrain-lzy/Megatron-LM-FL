@@ -1,0 +1,800 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>DCP Packing — Gap Analysis</title>
+<meta name="claude:search" content="Reference memo on Megatron-LM dynamic context parallel packing: the constrained-LPT scheduling algorithm behind next_dynamic_cp_group_packing_aware, the end-to-end execution flow from DataLoader through DP reroute to runtime CP group selection, and a seven-gap analysis covering cross-microbatch imbalance, PP bubble variance, attention-only workload metric, multimodal reroute block, CUDA graph incompatibility, dataloader restrictions, and FlagScale ms-swift path weaknesses.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Mono:wght@400;700&display=swap">
+<style>
+/* Layout: single-column memo, max 760px, section-ruled */
+:root {
+  --bg: #f7f6f2;
+  --surface: #ffffff;
+  --surface-alt: #f0eff9;
+  --border: #d8d5e8;
+  --text: #1a1a2e;
+  --text-dim: #6b6890;
+  --accent: #2d6be4;
+  --warn: #c4720a;
+  --critical: #c03030;
+  --code-bg: #edeaf8;
+  --code-text: #2a2060;
+  --badge-critical-bg: #fde8e8;
+  --badge-critical-text: #b02020;
+  --badge-high-bg: #fef3e2;
+  --badge-high-text: #9a5800;
+  --badge-medium-bg: #e8f0fe;
+  --badge-medium-text: #1a4fb0;
+  --yes: #1a7a3a;
+  --no: #9a1a1a;
+  --table-head-bg: #edeaf8;
+  --table-row-alt: #f7f6fb;
+  color-scheme: light;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0f1117;
+    --surface: #181c27;
+    --surface-alt: #1e2235;
+    --border: #2a3042;
+    --text: #c8d0e0;
+    --text-dim: #6b7899;
+    --accent: #4f8ef7;
+    --warn: #e8963a;
+    --critical: #e05555;
+    --code-bg: #1a1f2e;
+    --code-text: #8bb4f8;
+    --badge-critical-bg: #2a1a1a;
+    --badge-critical-text: #f08080;
+    --badge-high-bg: #261e10;
+    --badge-high-text: #f0aa50;
+    --badge-medium-bg: #131a30;
+    --badge-medium-text: #7aabf8;
+    --yes: #4fc070;
+    --no: #e07070;
+    --table-head-bg: #1e2440;
+    --table-row-alt: #161b2a;
+    color-scheme: dark;
+  }
+}
+
+:root[data-theme="dark"] {
+  --bg: #0f1117;
+  --surface: #181c27;
+  --surface-alt: #1e2235;
+  --border: #2a3042;
+  --text: #c8d0e0;
+  --text-dim: #6b7899;
+  --accent: #4f8ef7;
+  --warn: #e8963a;
+  --critical: #e05555;
+  --code-bg: #1a1f2e;
+  --code-text: #8bb4f8;
+  --badge-critical-bg: #2a1a1a;
+  --badge-critical-text: #f08080;
+  --badge-high-bg: #261e10;
+  --badge-high-text: #f0aa50;
+  --badge-medium-bg: #131a30;
+  --badge-medium-text: #7aabf8;
+  --yes: #4fc070;
+  --no: #e07070;
+  --table-head-bg: #1e2440;
+  --table-row-alt: #161b2a;
+  color-scheme: dark;
+}
+
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+body {
+  background: var(--bg);
+  color: var(--text);
+  font-family: 'Inter', system-ui, sans-serif;
+  font-size: 13px;
+  line-height: 1.65;
+  padding-left: max(24px, env(safe-area-inset-left, 0px));
+  padding-right: max(24px, env(safe-area-inset-right, 0px));
+  padding-block: 48px;
+}
+
+.page {
+  max-width: 760px;
+  margin: 0 auto;
+}
+
+/* Document header */
+.doc-header {
+  margin-bottom: 36px;
+  padding-bottom: 24px;
+  border-bottom: 1px solid var(--border);
+}
+
+.doc-header .eyebrow {
+  font-family: 'Space Mono', monospace;
+  font-size: 11px;
+  color: var(--text-dim);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  margin-bottom: 10px;
+}
+
+.doc-header h1 {
+  font-size: 28px;
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.2;
+  text-wrap: balance;
+  margin-bottom: 8px;
+}
+
+.doc-header .subtitle {
+  font-family: 'Space Mono', monospace;
+  font-size: 11px;
+  color: var(--accent);
+  margin-bottom: 4px;
+}
+
+.doc-header .meta {
+  font-size: 11px;
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Executive summary */
+.exec-summary {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  padding: 16px 20px;
+  margin-bottom: 36px;
+  border-radius: 2px;
+}
+
+.exec-summary p {
+  color: var(--text);
+  line-height: 1.7;
+}
+
+/* Sections */
+section {
+  margin-bottom: 0;
+  padding: 28px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+section:last-of-type {
+  border-bottom: none;
+}
+
+.section-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.gap-num {
+  font-family: 'Space Mono', monospace;
+  font-size: 11px;
+  color: var(--text-dim);
+  min-width: 28px;
+  padding-top: 3px;
+  font-variant-numeric: tabular-nums;
+}
+
+.section-head h2 {
+  font-size: 20px;
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.3;
+  text-wrap: balance;
+  flex: 1;
+}
+
+.badge {
+  font-family: 'Space Mono', monospace;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  padding: 3px 8px;
+  border-radius: 2px;
+  white-space: nowrap;
+  margin-top: 4px;
+}
+
+.badge-critical { background: var(--badge-critical-bg); color: var(--badge-critical-text); }
+.badge-high     { background: var(--badge-high-bg);     color: var(--badge-high-text); }
+.badge-medium   { background: var(--badge-medium-bg);   color: var(--badge-medium-text); }
+
+.section-body {
+  padding-left: 40px;
+}
+
+.section-body p {
+  margin-bottom: 10px;
+  color: var(--text);
+  line-height: 1.7;
+}
+
+.section-body p:last-child { margin-bottom: 0; }
+
+code {
+  font-family: 'Space Mono', monospace;
+  font-size: 11px;
+  background: var(--code-bg);
+  color: var(--code-text);
+  padding: 1px 5px;
+  border-radius: 2px;
+}
+
+.code-ref {
+  display: inline-block;
+  font-family: 'Space Mono', monospace;
+  font-size: 11px;
+  color: var(--text-dim);
+  margin-top: 8px;
+}
+
+.code-ref::before {
+  content: "↗ ";
+  color: var(--accent);
+}
+
+/* Gap matrix table */
+.matrix-section {
+  margin: 36px 0;
+}
+
+.matrix-section h2 {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--text);
+  margin-bottom: 16px;
+  letter-spacing: 0.01em;
+}
+
+.table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+thead th {
+  background: var(--table-head-bg);
+  font-family: 'Space Mono', monospace;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+  padding: 10px 14px;
+  text-align: left;
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+tbody td {
+  padding: 9px 14px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: middle;
+  color: var(--text);
+}
+
+tbody tr:last-child td { border-bottom: none; }
+tbody tr:nth-child(even) { background: var(--table-row-alt); }
+
+.td-gap {
+  font-family: 'Space Mono', monospace;
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+.yes-mark { color: var(--yes); font-weight: 600; }
+.no-mark  { color: var(--no); }
+.na-mark  { color: var(--text-dim); }
+.cost-cell { color: var(--warn); font-size: 11px; }
+
+/* SVG diagram */
+.diagram-section {
+  margin: 36px 0;
+}
+
+.diagram-section h2 {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--text);
+  margin-bottom: 16px;
+}
+
+figure {
+  margin: 0;
+}
+
+figure svg {
+  max-width: 100%;
+  height: auto;
+  display: block;
+}
+
+figcaption {
+  font-size: 11px;
+  color: var(--text-dim);
+  margin-top: 10px;
+  line-height: 1.5;
+  font-family: 'Space Mono', monospace;
+}
+
+/* Recommendations */
+.rec-section h2 {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--text);
+  margin-bottom: 20px;
+}
+
+.rec-list {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.rec-item {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  padding: 14px 18px;
+  border-radius: 2px;
+  display: flex;
+  gap: 14px;
+  align-items: flex-start;
+}
+
+.rec-horizon {
+  font-family: 'Space Mono', monospace;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  padding-top: 2px;
+  min-width: 72px;
+}
+
+.rec-horizon.short { color: var(--warn); }
+.rec-horizon.medium { color: var(--accent); }
+.rec-horizon.long { color: var(--text-dim); }
+
+.rec-body strong {
+  display: block;
+  font-weight: 600;
+  font-size: 13px;
+  color: var(--text);
+  margin-bottom: 4px;
+}
+
+.rec-body p {
+  color: var(--text-dim);
+  font-size: 12px;
+  line-height: 1.6;
+}
+</style>
+</head>
+<body>
+<div class="page">
+
+  <header class="doc-header">
+    <div class="eyebrow">Internal Engineering Memo · Distributed Training · Algorithm · Flow · Gaps</div>
+    <h1>DCP Packing — Gap Analysis</h1>
+    <p>历史背景：本文分析 Dynamic CP，不是当前静态 CP 窗口调度器的算法说明。入门请看 <a href="README.md">阅读路线</a>。</p>
+    <div class="subtitle">megatron/core/datasets/data_schedule.py · DefaultDynamicCPScheduler · next_dynamic_cp_group_packing_aware</div>
+    <div class="meta">2026-12 · Megatron-LM-latest</div>
+  </header>
+
+  <div class="exec-summary">
+    <p>The <code>DefaultDynamicCPScheduler</code> optimizes per-rank attention FLOPs balance <em>within</em> a single microbatch but applies no cross-microbatch objective. Because the outer scheduling loop is purely greedy, early rounds capture long sequences into fat microbatches and later rounds produce thin ones from the leftover pool, causing token-count variance of up to an order of magnitude within the same global step. Variation can contribute to pipeline waits, but is not a measurement of 1F1B idle time. Seven distinct gaps are documented below; five have no mitigation path without code changes.</p>
+  </div>
+
+  <!-- ======== Algorithm principles ======== -->
+  <section>
+    <div class="section-head">
+      <h2>Algorithm principles — <code style="font-size:15px">next_dynamic_cp_group_packing_aware</code></h2>
+    </div>
+    <div class="section-body">
+      <p><strong>Decision variables and objective.</strong> For each sequence, in descending length order, the scheduler makes a binary choice: (a) <em>add</em> the sequence to an existing CP group of a given runtime size, or (b) create a <em>new</em> CP group from currently free DPxCP ranks. The objective is to minimize the projected makespan — <code>projected_max = max over all ranks of (exec_times[rank] + per_gpu_cost if rank ∈ target group, else exec_times[rank])</code> — evaluated for every legal candidate placement before one is committed.</p>
+      <p><strong>Cost function.</strong> <code>workload(seq_len, cp_size) = seq_len² / cp_size</code>. This is an exact attention-FLOPs proxy, not a heuristic: under ring attention each rank computes a <code>(seq_len / cp_size) × seq_len</code> QK·V block, so per-rank cost scales as <code>(seq_len/cp_size)² × cp_size = seq_len² / cp_size</code>.</p>
+      <p><strong>Two hard constraints.</strong> First, the capacity (bin-packing) constraint: <code>packing_sequence_len[group] + per_rank_length(seq_len, cp_size) ≤ max_seqlen_per_rank</code> — the per-rank physical token budget of a group may not be exceeded. Second, the makespan cap used to prune candidate placements: <code>cap = local_tall × max_seqlen_per_rank × 1.05</code>, where <code>local_tall</code> is the tallest sequence in the current microbatch. The cap bounds <code>projected_max</code> so no placement can be accepted that would leave a rank more than ~5% beyond the workload implied by giving the whole capacity to the tallest sequence; the 5% slack absorbs normal scheduling variance while preventing degenerate assignments.</p>
+      <p><strong>Minimum CP size.</strong> For a sequence of length <code>L</code>, <code>cp_min</code> is the smallest enabled CP size such that <code>L / cp_size ≤ max_seqlen_per_rank</code> (after zigzag alignment padding). Sequences longer than <code>max_seqlen_per_rank × max_cp_size</code> raise immediately at scheduling time.</p>
+      <p><strong>Algorithmic family.</strong> This is a constrained variant of P‖Cmax (identical-parallel-machine makespan minimization) in which the number of "machines" (the runtime CP size) and their grouping into ranks are themselves decision variables. Descending-length processing is LPT-like; the classical identical-machine LPT bound does not carry over to runtime group and capacity constraints. Each microbatch is one instance of this subproblem, solved greedily.</p>
+      <p><strong>Larger-than-minimum CP.</strong> A short sequence with <code>cp_min = 1</code> may still be assigned to a <code>cp = 4</code> group when doing so lowers <code>projected_max</code> more than creating a new single-rank group would, provided the group's capacity budget absorbs it. This "packing-aware" placement is what distinguishes this scheduler from the legacy DCP scheduler: short sequences deliberately ride along inside large CP groups to flatten the critical-path rank workload, rather than always taking the cheapest individually-fitting group.</p>
+      <span class="code-ref">data_schedule_utils.py:699–991</span>
+    </div>
+  </section>
+
+  <!-- ======== Execution flow ======== -->
+  <section>
+    <div class="section-head">
+      <h2>Execution flow — raw data to ring attention</h2>
+    </div>
+    <div class="section-body">
+      <figure>
+        <svg viewBox="0 0 980 210" role="img" aria-label="Pipeline of the dynamic CP packing path: DataLoader per DP rank, all-gather of sequence lengths, the DefaultDynamicCPScheduler greedy loop, DP-group reroute of token tensors, packed microbatch construction, per-VPP-stage RerunDataIterators, and forward-time runtime CP group lookup feeding ring attention"
+             xmlns="http://www.w3.org/2000/svg" style="max-width:100%;height:auto;display:block;">
+          <defs>
+            <marker id="arr2" markerWidth="8" markerHeight="6" refX="8" refY="3" orient="auto">
+              <polygon points="0 0, 8 3, 0 6" fill="currentColor" opacity="0.6"/>
+            </marker>
+          </defs>
+
+          <!-- step numbers -->
+          <g font-family="Space Mono, monospace" font-size="10" fill="currentColor" opacity="0.45">
+            <text x="70"   y="52">1</text>
+            <text x="210"  y="52">2</text>
+            <text x="350"  y="52">3</text>
+            <text x="490"  y="52">4</text>
+            <text x="630"  y="52">5</text>
+            <text x="770"  y="52">6</text>
+            <text x="910"  y="52">7</text>
+          </g>
+
+          <!-- boxes: x = 10,150,290,430,570,710,850 ; w=120 ; y=60 ; h=72 -->
+          <!-- 1 DataLoader -->
+          <rect x="10" y="60" width="120" height="72" rx="3" fill="var(--surface)" stroke="currentColor" stroke-opacity="0.5" stroke-width="1.2"/>
+          <text x="70" y="88" font-family="Space Mono, monospace" font-size="11" fill="currentColor" text-anchor="middle" font-weight="700">DataLoader</text>
+          <text x="70" y="104" font-family="Space Mono, monospace" font-size="10" fill="currentColor" opacity="0.6" text-anchor="middle">× dp_size</text>
+          <text x="70" y="120" font-family="Space Mono, monospace" font-size="9" fill="currentColor" opacity="0.5" text-anchor="middle">raw samples</text>
+
+          <!-- 2 all-gather -->
+          <rect x="150" y="60" width="120" height="72" rx="3" fill="var(--surface)" stroke="currentColor" stroke-opacity="0.5" stroke-width="1.2"/>
+          <text x="210" y="80" font-family="Space Mono, monospace" font-size="11" fill="currentColor" text-anchor="middle" font-weight="700">all-gather</text>
+          <text x="210" y="94" font-family="Space Mono, monospace" font-size="10" fill="currentColor" opacity="0.6" text-anchor="middle">seq_lens</text>
+          <text x="210" y="108" font-family="Space Mono, monospace" font-size="10" fill="currentColor" opacity="0.6" text-anchor="middle">(DP group)</text>
+          <text x="210" y="124" font-family="Space Mono, monospace" font-size="9" fill="currentColor" opacity="0.5" text-anchor="middle">(gid, seqlen)</text>
+
+          <!-- 3 scheduler (accent) -->
+          <rect x="290" y="60" width="120" height="72" rx="3" fill="#4f8ef7" fill-opacity="0.18" stroke="#4f8ef7" stroke-width="1.6"/>
+          <text x="350" y="80" font-family="Space Mono, monospace" font-size="10" fill="currentColor" text-anchor="middle" font-weight="700">DynamicCP</text>
+          <text x="350" y="93" font-family="Space Mono, monospace" font-size="10" fill="currentColor" text-anchor="middle" font-weight="700">Scheduler</text>
+          <text x="350" y="109" font-family="Space Mono, monospace" font-size="9" fill="currentColor" opacity="0.6" text-anchor="middle">greedy loop:</text>
+          <text x="350" y="122" font-family="Space Mono, monospace" font-size="9" fill="currentColor" opacity="0.6" text-anchor="middle">groups[mb][dcp]</text>
+
+          <!-- 4 reroute -->
+          <rect x="430" y="60" width="120" height="72" rx="3" fill="var(--surface)" stroke="currentColor" stroke-opacity="0.5" stroke-width="1.2"/>
+          <text x="490" y="80" font-family="Space Mono, monospace" font-size="11" fill="currentColor" text-anchor="middle" font-weight="700">reroute</text>
+          <text x="490" y="96" font-family="Space Mono, monospace" font-size="9" fill="currentColor" opacity="0.6" text-anchor="middle">DP all-gather</text>
+          <text x="490" y="108" font-family="Space Mono, monospace" font-size="9" fill="currentColor" opacity="0.6" text-anchor="middle">per data key</text>
+          <text x="490" y="124" font-family="Space Mono, monospace" font-size="9" fill="currentColor" opacity="0.5" text-anchor="middle">→ target ranks</text>
+
+          <!-- 5 build packed -->
+          <rect x="570" y="60" width="120" height="72" rx="3" fill="var(--surface)" stroke="currentColor" stroke-opacity="0.5" stroke-width="1.2"/>
+          <text x="630" y="78" font-family="Space Mono, monospace" font-size="10" fill="currentColor" text-anchor="middle" font-weight="700">build_packed_</text>
+          <text x="630" y="91" font-family="Space Mono, monospace" font-size="10" fill="currentColor" text-anchor="middle" font-weight="700">microbatches</text>
+          <text x="630" y="108" font-family="Space Mono, monospace" font-size="9" fill="currentColor" opacity="0.6" text-anchor="middle">THD packed dict</text>
+          <text x="630" y="122" font-family="Space Mono, monospace" font-size="9" fill="currentColor" opacity="0.5" text-anchor="middle">+ local_cp_size</text>
+
+          <!-- 6 RerunDataIterator -->
+          <rect x="710" y="60" width="120" height="72" rx="3" fill="var(--surface)" stroke="currentColor" stroke-opacity="0.5" stroke-width="1.2"/>
+          <text x="770" y="80" font-family="Space Mono, monospace" font-size="10" fill="currentColor" text-anchor="middle" font-weight="700">RerunDataIter</text>
+          <text x="770" y="96" font-family="Space Mono, monospace" font-size="9" fill="currentColor" opacity="0.6" text-anchor="middle">× vpp_stage</text>
+          <text x="770" y="112" font-family="Space Mono, monospace" font-size="9" fill="currentColor" opacity="0.6" text-anchor="middle">independent</text>
+          <text x="770" y="126" font-family="Space Mono, monospace" font-size="9" fill="currentColor" opacity="0.5" text-anchor="middle">per stage</text>
+
+          <!-- 7 forward -->
+          <rect x="850" y="60" width="120" height="72" rx="3" fill="var(--surface)" stroke="currentColor" stroke-opacity="0.5" stroke-width="1.2"/>
+          <text x="910" y="76" font-family="Space Mono, monospace" font-size="9" fill="currentColor" text-anchor="middle" font-weight="700">forward:</text>
+          <text x="910" y="90" font-family="Space Mono, monospace" font-size="8" fill="currentColor" opacity="0.7" text-anchor="middle">dynamic_cp_groups</text>
+          <text x="910" y="102" font-family="Space Mono, monospace" font-size="8" fill="currentColor" opacity="0.7" text-anchor="middle">[local_cp_size]</text>
+          <text x="910" y="118" font-family="Space Mono, monospace" font-size="9" fill="currentColor" opacity="0.6" text-anchor="middle">runtime CP group</text>
+          <text x="910" y="128" font-family="Space Mono, monospace" font-size="9" fill="currentColor" opacity="0.5" text-anchor="middle">→ ring attn</text>
+
+          <!-- arrows -->
+          <g stroke="currentColor" stroke-opacity="0.55" stroke-width="1.4">
+            <line x1="130" y1="96" x2="146" y2="96" marker-end="url(#arr2)"/>
+            <line x1="270" y1="96" x2="286" y2="96" marker-end="url(#arr2)"/>
+            <line x1="410" y1="96" x2="426" y2="96" marker-end="url(#arr2)"/>
+            <line x1="550" y1="96" x2="566" y2="96" marker-end="url(#arr2)"/>
+            <line x1="690" y1="96" x2="706" y2="96" marker-end="url(#arr2)"/>
+            <line x1="830" y1="96" x2="846" y2="96" marker-end="url(#arr2)"/>
+          </g>
+
+          <!-- per-PP-stage annotation -->
+          <text x="490" y="168" font-family="Space Mono, monospace" font-size="10" fill="currentColor" opacity="0.55" text-anchor="middle">every PP stage re-runs steps 1–6 independently on identical data, then strips stage-irrelevant keys</text>
+          <line x1="490" y1="150" x2="490" y2="158" stroke="currentColor" stroke-opacity="0.3" stroke-width="1" marker-end="url(#arr2)"/>
+        </svg>
+        <figcaption>End-to-end packing path per global step. Steps 1–2 gather a global (gid, seqlen) view inside the DP group; step 3 is the constrained-LPT scheduling loop; steps 4–5 physically move token tensors and emit THD packed dicts carrying a local_cp_size scalar; step 7 resolves the runtime process group from the pre-created {size → ProcessGroup} map for that microbatch's ring attention.</figcaption>
+      </figure>
+
+      <p><strong>PP independence.</strong> Each pipeline stage re-runs steps 1–6 identically on its own TP-rank-0 iterator, producing byte-identical schedules without any PP-axis broadcast, then strips keys it does not consume: PP0 keeps <code>{tokens, position_ids, original_seq_len, padded_seq_len}</code>; middle stages keep only <code>{original_seq_len, padded_seq_len}</code> (the scheduling metadata); PP3 keeps <code>{labels, loss_mask, original_seq_len, padded_seq_len}</code>. Middle stages retain the two length scalars because the packed-row metadata (cu_seqlens and friends) is derived from them; the scalars are two int32s per sample, so per-stage retention is far cheaper than a PP metadata broadcast.</p>
+      <p><strong>Exhaustion propagation.</strong> Only TP rank 0 reads data, so a rank that exhausts its iterator must inform the rest of the grid before anyone enters a collective. A single <code>exhausted</code> flag is reduced with <code>all_reduce(MAX)</code> over three groups in sequence — TP, then DPxCP, then PP — which reaches every rank of the full parallel grid and turns a local StopIteration into a globally consistent one.</p>
+      <p><strong>VPP alignment.</strong> When virtual pipeline stages are enabled, the microbatch count must satisfy <code>len(microbatches) % microbatch_group_size_per_vp_stage == 0</code>. <code>align_sample_id_groups</code> reaches that multiple by splitting the most splittable existing microbatch along sample boundaries — a single-group microbatch with ≥ 2 samples splits at the midpoint, and each half's group expands through the configured power-of-two size family (falling back to the full DPxCP group for non-power-of-two domains) so every rank slot is re-filled without dropping or duplicating samples.</p>
+      <span class="code-ref">data_schedule.py:233–429 · data_schedule_utils.py:994–1100</span>
+    </div>
+  </section>
+
+  <!-- Gap 1 -->
+  <section>
+    <div class="section-head">
+      <span class="gap-num">G-01</span>
+      <h2>No cross-microbatch token-count balancing</h2>
+      <span class="badge badge-critical">Critical</span>
+    </div>
+    <div class="section-body">
+      <p>The outer <code>while sample_id_seqlens</code> loop in <code>get_groups_and_subsamples</code> calls <code>next_dynamic_cp_group_packing_aware</code> once per microbatch and feeds it only the remaining leftovers from the previous call. There is no lookahead and no rebalancing between microbatches already formed. The cap used to bound candidate placements is <code>local_tall × max_seqlen_per_rank × 1.05</code>, where <code>local_tall</code> is the longest sequence <em>in the current call's input</em>; this shrinks monotonically across rounds, so early microbatches are formed under a permissive cap and late microbatches under a tight one. The result is systematic skew: microbatch token counts within the same global step routinely differ by 10–70×.</p>
+      <p>In the PP scenario documented in this session: MB1 carried 63 000 tokens/rank, MB3 carried 875 tokens/rank after VPP split — a 72× ratio with no mechanism to close it.</p>
+      <span class="code-ref">data_schedule.py:464–493 · data_schedule_utils.py:762–764</span>
+    </div>
+  </section>
+
+  <!-- Gap 2 -->
+  <section>
+    <div class="section-head">
+      <span class="gap-num">G-02</span>
+      <h2>PP stage execution balance is not an objective</h2>
+      <span class="badge badge-critical">Critical</span>
+    </div>
+    <div class="section-body">
+      <p>Each PP stage independently re-runs the identical schedule and strips unused fields (<code>tokens</code>/<code>position_ids</code> on middle stages, <code>labels</code>/<code>loss_mask</code> on first/last). This avoids a PP metadata broadcast but means PP stage execution time is entirely determined by token count per microbatch — there is no objective function term requiring that microbatch <em>i</em> takes approximately the same time as microbatch <em>j</em>.</p>
+      <p>The only current mitigation is <code>--sft-pad-to-packing-length</code>, which pads every bin to a fixed total length so all microbatches carry the same token count. For typical SFT data distributions (best-fit packing fills ~85–90% of capacity on average), this wastes 10–15% of compute on padding that never contributes to loss.</p>
+      <span class="code-ref">data_schedule.py:270–304 · arguments.py:1595–1610</span>
+    </div>
+  </section>
+
+  <!-- PP bubble diagram -->
+  <div class="diagram-section">
+    <h2>PP bubble from microbatch token-count variance (1F1B, pp=4, 3 microbatches)</h2>
+    <figure>
+      <svg viewBox="0 0 680 230" role="img" aria-label="1F1B pipeline diagram showing fat microbatches MB1 and MB2 versus thin microbatch MB3, with bubble gaps highlighted at PP stages 1–3 when MB3 passes through"
+           xmlns="http://www.w3.org/2000/svg" style="max-width:100%;height:auto;display:block;">
+        <defs>
+          <!-- arrow marker -->
+          <marker id="arr" markerWidth="8" markerHeight="6" refX="8" refY="3" orient="auto">
+            <polygon points="0 0, 8 3, 0 6" fill="currentColor" opacity="0.6"/>
+          </marker>
+          <!-- hatch for bubble -->
+          <pattern id="hatch" patternUnits="userSpaceOnUse" width="6" height="6" patternTransform="rotate(45)">
+            <line x1="0" y1="0" x2="0" y2="6" stroke="#c03030" stroke-width="1.2" stroke-opacity="0.5"/>
+          </pattern>
+        </defs>
+
+        <!-- Y-axis labels -->
+        <text x="8"  y="62"  font-family="Space Mono, monospace" font-size="11" fill="currentColor" opacity="0.6" dominant-baseline="middle">PP 0</text>
+        <text x="8"  y="102" font-family="Space Mono, monospace" font-size="11" fill="currentColor" opacity="0.6" dominant-baseline="middle">PP 1</text>
+        <text x="8"  y="142" font-family="Space Mono, monospace" font-size="11" fill="currentColor" opacity="0.6" dominant-baseline="middle">PP 2</text>
+        <text x="8"  y="182" font-family="Space Mono, monospace" font-size="11" fill="currentColor" opacity="0.6" dominant-baseline="middle">PP 3</text>
+
+        <!-- horizontal gridlines -->
+        <line x1="52" y1="44"  x2="660" y2="44"  stroke="currentColor" stroke-opacity="0.08" stroke-width="1"/>
+        <line x1="52" y1="84"  x2="660" y2="84"  stroke="currentColor" stroke-opacity="0.08" stroke-width="1"/>
+        <line x1="52" y1="124" x2="660" y2="124" stroke="currentColor" stroke-opacity="0.08" stroke-width="1"/>
+        <line x1="52" y1="164" x2="660" y2="164" stroke="currentColor" stroke-opacity="0.08" stroke-width="1"/>
+        <line x1="52" y1="204" x2="660" y2="204" stroke="currentColor" stroke-opacity="0.08" stroke-width="1"/>
+
+        <!-- time axis -->
+        <line x1="52" y1="210" x2="650" y2="210" stroke="currentColor" stroke-opacity="0.3" stroke-width="1" marker-end="url(#arr)"/>
+        <text x="654" y="214" font-family="Space Mono, monospace" font-size="10" fill="currentColor" opacity="0.5">time</text>
+
+        <!-- ==== MB1 (fat, ~160px wide) ==== -->
+        <!-- PP0 F1 -->
+        <rect x="56"  y="46" width="156" height="34" rx="2" fill="#4f8ef7" fill-opacity="0.75" stroke="#4f8ef7" stroke-width="1" stroke-opacity="0.9"/>
+        <text x="134" y="68" font-family="Space Mono, monospace" font-size="10" fill="white" text-anchor="middle" font-weight="700">MB1 F</text>
+        <!-- PP1 F1 -->
+        <rect x="216" y="86" width="156" height="34" rx="2" fill="#4f8ef7" fill-opacity="0.75" stroke="#4f8ef7" stroke-width="1" stroke-opacity="0.9"/>
+        <text x="294" y="108" font-family="Space Mono, monospace" font-size="10" fill="white" text-anchor="middle" font-weight="700">MB1 F</text>
+        <!-- PP2 F1 -->
+        <rect x="376" y="126" width="156" height="34" rx="2" fill="#4f8ef7" fill-opacity="0.75" stroke="#4f8ef7" stroke-width="1" stroke-opacity="0.9"/>
+        <text x="454" y="148" font-family="Space Mono, monospace" font-size="10" fill="white" text-anchor="middle" font-weight="700">MB1 F</text>
+        <!-- PP3 F1+B1 -->
+        <rect x="536" y="166" width="78"  height="34" rx="2" fill="#4f8ef7" fill-opacity="0.75" stroke="#4f8ef7" stroke-width="1" stroke-opacity="0.9"/>
+        <text x="575" y="188" font-family="Space Mono, monospace" font-size="10" fill="white" text-anchor="middle" font-weight="700">MB1 F+B</text>
+
+        <!-- ==== MB2 (fat, ~160px wide) ==== -->
+        <!-- PP0 F2 -->
+        <rect x="216" y="46" width="156" height="34" rx="2" fill="#3a6fd4" fill-opacity="0.75" stroke="#3a6fd4" stroke-width="1" stroke-opacity="0.9"/>
+        <text x="294" y="68" font-family="Space Mono, monospace" font-size="10" fill="white" text-anchor="middle" font-weight="700">MB2 F</text>
+        <!-- PP1 B1 + F2 staggered: show B1 then F2 -->
+        <!-- PP1 B1 -->
+        <rect x="376" y="86" width="78"  height="34" rx="2" fill="#4f8ef7" fill-opacity="0.45" stroke="#4f8ef7" stroke-width="1" stroke-opacity="0.6"/>
+        <text x="415" y="108" font-family="Space Mono, monospace" font-size="10" fill="currentColor" text-anchor="middle" opacity="0.8">MB1 B</text>
+        <!-- PP1 F2 -->
+        <rect x="456" y="86" width="156" height="34" rx="2" fill="#3a6fd4" fill-opacity="0.75" stroke="#3a6fd4" stroke-width="1" stroke-opacity="0.9"/>
+        <text x="534" y="108" font-family="Space Mono, monospace" font-size="10" fill="white" text-anchor="middle" font-weight="700">MB2 F</text>
+        <!-- PP2 B1 -->
+        <rect x="536" y="126" width="78"  height="34" rx="2" fill="#4f8ef7" fill-opacity="0.45" stroke="#4f8ef7" stroke-width="1" stroke-opacity="0.6"/>
+        <text x="575" y="148" font-family="Space Mono, monospace" font-size="10" fill="currentColor" text-anchor="middle" opacity="0.8">MB1 B</text>
+
+        <!-- ==== MB3 (thin, ~24px wide) ==== -->
+        <!-- PP0 F3 -->
+        <rect x="376" y="46" width="24"  height="34" rx="2" fill="#c8d0e0" fill-opacity="0.35" stroke="currentColor" stroke-width="1" stroke-opacity="0.5"/>
+        <text x="388" y="61" font-family="Space Mono, monospace" font-size="8" fill="currentColor" text-anchor="middle" opacity="0.7">M3</text>
+
+        <!-- bubble gap: PP1 waiting for MB3 -->
+        <!-- bubble: gap between end of MB1B and start of MB3 forward on PP1 -->
+        <!-- PP1: MB3 F arrives at ~x=404 (PP0 ends 400), very thin -->
+        <rect x="400" y="86" width="24"  height="34" rx="2" fill="#c8d0e0" fill-opacity="0.35" stroke="currentColor" stroke-width="1" stroke-opacity="0.5"/>
+        <text x="412" y="101" font-family="Space Mono, monospace" font-size="8" fill="currentColor" text-anchor="middle" opacity="0.7">M3</text>
+
+        <!-- BUBBLE region on PP0 after MB3 F and before pipeline drain -->
+        <!-- Show idle gap on PP0 after x=400 -->
+        <rect x="400" y="46" width="236" height="34" rx="2" fill="url(#hatch)" stroke="#c03030" stroke-width="1" stroke-opacity="0.4" stroke-dasharray="4 2"/>
+        <text x="518" y="68" font-family="Space Mono, monospace" font-size="10" fill="#c03030" text-anchor="middle" opacity="0.85">idle (bubble)</text>
+
+        <!-- bubble annotation arrow -->
+        <line x1="508" y1="46" x2="508" y2="20" stroke="#c03030" stroke-width="1.2" stroke-opacity="0.7" stroke-dasharray="3 2" marker-end="url(#arr)"/>
+        <text x="510" y="16" font-family="Space Mono, monospace" font-size="10" fill="#c03030" text-anchor="middle" opacity="0.9">bubble: token-count variance</text>
+
+        <!-- legend -->
+        <rect x="56" y="216" width="12" height="8" rx="1" fill="#4f8ef7" fill-opacity="0.75"/>
+        <text x="72" y="223" font-family="Space Mono, monospace" font-size="9" fill="currentColor" opacity="0.6">MB1/MB2 (~7750 tok/rank)</text>
+        <rect x="230" y="216" width="12" height="8" rx="1" fill="#c8d0e0" fill-opacity="0.35" stroke="currentColor" stroke-width="0.8" stroke-opacity="0.5"/>
+        <text x="246" y="223" font-family="Space Mono, monospace" font-size="9" fill="currentColor" opacity="0.6">MB3 (~875 tok/rank)</text>
+        <rect x="400" y="216" width="12" height="8" rx="1" fill="url(#hatch)" stroke="#c03030" stroke-width="0.8" stroke-opacity="0.4"/>
+        <text x="416" y="223" font-family="Space Mono, monospace" font-size="9" fill="#c03030" opacity="0.8">idle bubble</text>
+      </svg>
+      <figcaption>Illustration of a possible wait in 1F1B; token counts and diagram widths are not measured stage times or a bubble rate.</figcaption>
+    </figure>
+  </div>
+
+  <!-- Gap 3 -->
+  <section>
+    <div class="section-head">
+      <span class="gap-num">G-03</span>
+      <h2>Workload metric covers attention FLOPs only</h2>
+      <span class="badge badge-medium">Medium</span>
+    </div>
+    <div class="section-body">
+      <p>The cost function <code>workload(seq_len, cp_size) = seq_len² / cp_size</code> is an exact proxy for attention FLOPs under ring-attention: each rank computes a <code>(seq_len/cp_size) × seq_len</code> QK block, so cost ∝ <code>seq_len²/cp_size</code>. FFN cost, however, is linear in token count — not quadratic — and is independent of <code>cp_size</code> for fixed token count. When a large-CP group carries a mix of one very long sequence and several short ones, the scheduler sees the short sequences as nearly free (their quadratic term is small) but the FFN time for each packed token is non-negligible.</p>
+      <p>In practice this matters most for mixed short/long SFT batches (e.g., chain-of-thought examples next to 1-round Q&amp;A). For uniform long-context data the quadratic term dominates and the error is small.</p>
+      <span class="code-ref">data_schedule_utils.py:759–760</span>
+    </div>
+  </section>
+
+  <!-- Gap 4 -->
+  <section>
+    <div class="section-head">
+      <span class="gap-num">G-04</span>
+      <h2>Reroute schema is text-only; multimodal is blocked</h2>
+      <span class="badge badge-high">High</span>
+    </div>
+    <div class="section-body">
+      <p><code>reroute_samples_to_dcp_ranks</code> hard-asserts that all sample keys belong to <code>_REROUTE_KEY_SET = {tokens, labels, loss_mask, position_ids, original_seq_len, padded_seq_len}</code>. Any field outside this set raises immediately. Image patch tensors, video frame sequences, pixel-value buffers, and cross-modal position embeddings all fail this assert — the routing layout (per-token? per-sample? per-media item?) is undefined and would require non-trivial element-layout semantics before it could be added.</p>
+      <p>Consequence: <code>--dynamic-context-parallel</code> and multimodal training (LLaVA, MIMO, Qwen2.5-VL) are mutually exclusive without code changes.</p>
+      <span class="code-ref">data_schedule_utils.py:429–435</span>
+    </div>
+  </section>
+
+  <!-- Gap 5 -->
+  <section>
+    <div class="section-head">
+      <span class="gap-num">G-05</span>
+      <h2>Incompatible with CUDA graph capture</h2>
+      <span class="badge badge-high">High</span>
+    </div>
+    <div class="section-body">
+      <p>Dynamic CP selects a different <code>torch.distributed.ProcessGroup</code> per microbatch at runtime. CUDA graph capture bakes all NCCL calls — including the ring-attention KV exchange communicator — into a static replay sequence. These two mechanisms are fundamentally incompatible: the runtime group selection cannot be represented in a captured graph.</p>
+      <p>All three <code>--cuda-graph-impl</code> modes (<code>local</code>, <code>transformer_engine</code>, <code>full_iteration</code>) are blocked. For DSv4-flash full-parameter SFT, the CSA path's <code>torch.compile(fullgraph=True)</code> helpers specialize on pack length as a Python int; variable-length packs without <code>--sft-pad-to-packing-length</code> hit <code>recompile_limit</code> and abort, making dynamic-length dynamic CP doubly blocked on that path.</p>
+      <span class="code-ref">transformer_config.py:~2433 · collator.py:229–232</span>
+    </div>
+  </section>
+
+  <!-- Gap 6 -->
+  <section>
+    <div class="section-head">
+      <span class="gap-num">G-06</span>
+      <h2>Dataloader type and FSDP restrictions</h2>
+      <span class="badge badge-medium">Medium</span>
+    </div>
+    <div class="section-body">
+      <p>The scheduler requires <code>--dataloader-type single</code>; the <code>cyclic</code> variant is unsupported. Dynamic CP is also incompatible with Megatron FSDP. Both constraints are validated in <code>validate_args</code> and raise before training begins, but they limit composability with other features that depend on cyclic sampling or FSDP sharding.</p>
+      <span class="code-ref">arguments.py:1295–1298</span>
+    </div>
+  </section>
+
+  <!-- Gap 7 -->
+  <section>
+    <div class="section-head">
+      <span class="gap-num">G-07</span>
+      <h2>FlagScale ms-swift path has weaker balance guarantees</h2>
+      <span class="badge badge-high">High</span>
+    </div>
+    <div class="section-body">
+      <p>The FlagScale ms-swift backend uses offline BFD packing in <code>PackingDataset._build_packed_indices</code>: bins are formed without knowledge of which DP rank will receive them, so each DP rank independently gets a random subset of bins whose total token counts can differ significantly. There is no online all-gather + reroute step (that machinery lives in <code>wrap_data_iterator</code>, which the ms-swift path does not invoke). The <code>HybridCPDataLoaderWrapper</code> integration exists in <code>training.py</code> only for <code>--hybrid-context-parallel</code>, not for the ms-swift collator path.</p>
+      <p>Variable packed lengths can trigger recompilation in the compiled CSA helpers. The tested Megatron eager configuration does not require padding every bin to maximum length.</p>
+      <span class="code-ref">FlagScale/flagscale/train/megatron/data/swift/dataset/packing.py:176–217 · collator.py:229</span>
+    </div>
+  </section>
+
+  <!-- Gap matrix -->
+  <div class="matrix-section">
+    <h2>Gap severity matrix</h2>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Gap</th>
+            <th>Severity</th>
+            <th>Affects PP</th>
+            <th>Affects Multimodal</th>
+            <th>Has Workaround</th>
+            <th>Workaround Cost</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td class="td-gap">G-01 Cross-MB balance</td>
+            <td><span class="badge badge-critical">Critical</span></td>
+            <td class="yes-mark">✓</td>
+            <td class="no-mark">—</td>
+            <td class="yes-mark">Partial</td>
+            <td class="cost-cell">pad-to-length wastes 10–15%</td>
+          </tr>
+          <tr>
+            <td class="td-gap">G-02 PP objective</td>
+            <td><span class="badge badge-critical">Critical</span></td>
+            <td class="yes-mark">✓</td>
+            <td class="no-mark">—</td>
+            <td class="yes-mark">Partial</td>
+            <td class="cost-cell">same as G-01</td>
+          </tr>
+          <tr>
+            <td class="td-gap">G-03 Attn-only metric</td>
+            <td><span class="badge badge-medium">Medium</span></td>
+            <td class="yes-mark">✓</td>
+            <td class="no-mark">—</td>
+            <td class="no-mark">None</td>
+            <td class="na-mark">—</td>
+          </tr>
+          <tr>
+            <td class="td-gap">G-04 Text-only reroute</td>
+            <td><span class="badge badge-high">High</span></td>
+            <td class="no-mark">—</td>
+            <td class="yes-mark">✓</td>
+            <td class="no-mark">None</td>
+            <td class="na-mark">—</td>
+          </tr>
+          <tr>
+            <td class="td-gap">G-05 CUDA graph</td>
+            <td><span class="badge badge-high">High</span></td>
+            <td class="no-mark">—</td>
+            <td class="no-mark">—</td>
+            <td class="yes-mark">Partial</td>
+            <td class="cost-cell">disable dynamic CP or compile</td>
+          </tr>
+          <tr>
+            <td class="td-gap">G-06 Dataloader / FSDP</td>
+            <td><span class="badge badge-medium">Medium</span></td>
+            <td class="no-mark">—</td>
+            <td class="no-mark">—</td>
+            <td class="no-mark">None</td>
+            <td class="na-mark">—</td>
+          </tr>
+          <tr>
+            <td class="td-gap">G-07 ms-swift path</td>
+            <td><span class="badge badge-high">High</span></td>
+            <td class="yes-mark">✓</td>
+            <td class="no-mark">—</td>
+            <td class="yes-mark">Partial</td>
+            <td class="cost-cell">pad-to-length mandatory for DSv4</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- Recommendations -->
+  <section class="rec-section">
+    <h2>Scope and current implementation</h2>
+    <p>This page describes the original dynamic-CP scheduler, not the static-CP window scheduler. DSv4 does not support dynamic CP in this implementation. The tested DSv4 path uses static contiguous CP, BFD and cost-based step partitioning, with 128-row local alignment and eager metadata. Equal padded length does not guarantee equal compute.</p>
+    <p>See the <a href="project_design_doc.md">current design and worked example</a> and the <a href="window_balanced_scheduler_report.md">end-to-end comparisons</a>. The results are comparisons with dp_balanced, not with DCP.</p>
+  </section>
+
+</div>
+</body>
+</html>

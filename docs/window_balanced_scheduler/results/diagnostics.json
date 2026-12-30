@@ -1,0 +1,95 @@
+{
+  "dp_balanced/1": [
+    {
+      "samples": 1024,
+      "tokens": 165279,
+      "microbatches": 47,
+      "steps": 8,
+      "supervised_tokens": 126061,
+      "seconds": 94.67709227907471,
+      "launch_to_exit_seconds": 146.04832062684,
+      "trace": {
+        "rounds": [
+          6,
+          6,
+          6,
+          5,
+          7,
+          6,
+          5,
+          6
+        ],
+        "dp_round_gap": 0.0030164392892324653,
+        "pp_stage_gap": 0.1157808288791255,
+        "outside_fb_fraction": 0.6274196883682643,
+        "outside_fb_ms_per_rank": 56637.685698509216
+      }
+    }
+  ],
+  "window_balanced/4/dsv4_contiguous": [
+    {
+      "samples": 1024,
+      "tokens": 165279,
+      "microbatches": 42,
+      "steps": 8,
+      "supervised_tokens": 126061,
+      "seconds": 102.15991003601812,
+      "launch_to_exit_seconds": 151.03894314076751,
+      "trace": {
+        "rounds": [
+          14,
+          4,
+          2,
+          1,
+          13,
+          3,
+          3,
+          2
+        ],
+        "dp_round_gap": 0.0029509578907543016,
+        "pp_stage_gap": 0.11460227264332251,
+        "outside_fb_fraction": 0.6629361539304064,
+        "outside_fb_ms_per_rank": 64785.51579888662
+      }
+    }
+  ],
+  "window_balanced/4/dsv4_contiguous/bfd_pipeline": [
+    {
+      "samples": 1024,
+      "tokens": 165279,
+      "microbatches": 42,
+      "steps": 8,
+      "supervised_tokens": 126061,
+      "seconds": 93.26351719989907,
+      "launch_to_exit_seconds": 145.08830135688186,
+      "trace": {
+        "rounds": [
+          5,
+          5,
+          5,
+          6,
+          5,
+          5,
+          5,
+          6
+        ],
+        "dp_round_gap": 0.005024667153755245,
+        "pp_stage_gap": 0.1692205860047886,
+        "outside_fb_fraction": 0.6622535492863469,
+        "outside_fb_ms_per_rank": 58085.66501363119,
+        "after_four_updates": {
+          "rounds": [
+            5,
+            5,
+            5,
+            6
+          ],
+          "dp_round_gap": 0.01624332597041061,
+          "pp_stage_gap": 0.31202220674715414,
+          "outside_fb_fraction": 0.6664320379031055,
+          "outside_fb_ms_per_rank": 6352.403325716655
+        }
+      }
+    }
+  ]
+}

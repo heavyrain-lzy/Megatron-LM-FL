@@ -1,0 +1,41 @@
+{
+  "dp_balanced/1": [
+    {
+      "samples": 1024,
+      "tokens": 165279,
+      "microbatches": 47,
+      "steps": 8,
+      "supervised_tokens": 126061,
+      "seconds": 102.91527305799536,
+      "launch_to_exit_seconds": 156.25759950373322,
+      "trace": {
+        "rounds": [
+          6,
+          6,
+          6,
+          5,
+          7,
+          6,
+          5,
+          6
+        ],
+        "dp_round_gap": 0.007169020033601403,
+        "pp_stage_gap": 0.18429577424763663,
+        "outside_fb_fraction": 0.6206579891886997,
+        "outside_fb_ms_per_rank": 59080.423232396446,
+        "after_four_updates": {
+          "rounds": [
+            7,
+            6,
+            5,
+            6
+          ],
+          "dp_round_gap": 0.01912851633488728,
+          "pp_stage_gap": 0.330650017407439,
+          "outside_fb_fraction": 0.62538011915975,
+          "outside_fb_ms_per_rank": 6364.721577644348
+        }
+      }
+    }
+  ]
+}
